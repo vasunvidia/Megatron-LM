@@ -15,6 +15,10 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
 from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
+from megatron.core.fusions.fused_lm_head_cross_entropy import (
+    fused_lm_head_cross_entropy,
+    is_fused_lm_head_cross_entropy_enabled,
+)
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding
@@ -933,6 +937,18 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 # then back to [S’, B, H] for the output layer.
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
+
+        if (
+            labels is not None
+            and not in_inference_mode
+            and not runtime_gather_output
+            and not has_config_logger_enabled(self.config)
+            and is_fused_lm_head_cross_entropy_enabled()
+        ):
+            # Output layer and loss in one function; returns (loss, loss_sum, num_tokens)
+            return fused_lm_head_cross_entropy(
+                self, hidden_states, output_weight, labels, loss_mask
+            )
 
         # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
         emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
