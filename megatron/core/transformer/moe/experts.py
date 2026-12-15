@@ -839,6 +839,11 @@ class TEGroupedMLP(MegatronModule):
         # Emulate submodule pre-forward hooks
         ops.register_forward_pre_hook(self._make_fused_impl_pre_forward_hook())
 
+        # DistributedDataParallelConfig.wgrad_stream: the new ops' wgrads on the WGRAD stream.
+        attach_wgrad_stream = getattr(self, "_wgrad_stream_attach_fused_ops", None)
+        if attach_wgrad_stream is not None:
+            attach_wgrad_stream(ops)
+
         return ops
 
     def _make_fused_impl_pre_forward_hook(self) -> Callable:

@@ -277,6 +277,9 @@ class _ParamAndGradBucketGroup:
                 self.params.add(param)
 
         self.next_param_gather_bucket_group = None
+        # DistributedDataParallelConfig.wgrad_stream: the shared WgradStream (set by DDP); the
+        # grad reduce is issued from its stream.
+        self.wgrad_stream = None
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on
         # (distance 1) or with max_in_flight_grad_reduces=N (distance N): points to the bucket
         # group whose grad-reduce was dispatched N groups before mine in the backward pass.
@@ -635,6 +638,19 @@ class _ParamAndGradBucketGroup:
             # already been dispatched.
             return
 
+        wgrad_stream = getattr(self, 'wgrad_stream', None)
+        if wgrad_stream is not None:
+            # DistributedDataParallelConfig.wgrad_stream: everything below (predecessor drain,
+            # gradient scaling, the collective) is issued from the WGRAD stream after it waited
+            # on the compute stream, so the collective is ordered after the weight-gradient
+            # GEMMs issued there and the compute stream does not wait for them.
+            with wgrad_stream.grad_reduce_context(self):
+                self._start_grad_sync(force_all_reduce)
+            return
+        self._start_grad_sync(force_all_reduce)
+
+    def _start_grad_sync(self, force_all_reduce: Optional[bool] = False):
+        """`start_grad_sync` after its first-batch early return, on the current stream."""
         # Drain the predecessor bucket group's reduce-scatter before allocating ours. Linked
         # under reduce_scatter_with_fp32_accumulation, which holds an intermediate all-to-all
         # output tensor pinned until .wait() runs, and under max_in_flight_grad_reduces, which

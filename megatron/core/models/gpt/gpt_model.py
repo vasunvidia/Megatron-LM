@@ -404,6 +404,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.setup_embeddings_and_output_layer()
 
         self._tag_output_weight_for_grad_sync()
+        if getattr(self.config, "output_layer_late_grad_reduce", False):
+            self._register_output_layer_after_embedding()
 
         if has_config_logger_enabled(self.config):
             log_config_to_disk(
@@ -436,6 +438,24 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             )
 
             setattr(weight, DEFERRED_WGRAD_ATTR, DeferredWeightGrad("output_layer.weight"))
+
+    def _register_output_layer_after_embedding(self) -> None:
+        """TransformerConfig.output_layer_late_grad_reduce: move `output_layer` right after
+        `embedding` in the submodule registration order (parameter order), so that DDP's
+        reverse-order bucketing reduces the output weight's gradient late instead of first."""
+        mods = self._modules
+        if "output_layer" not in mods or "embedding" not in mods:
+            return
+        if self.share_embeddings_and_output_weights:
+            return
+        items = list(mods.items())
+        mods.clear()
+        for name, module in items:
+            if name == "output_layer":
+                continue
+            mods[name] = module
+            if name == "embedding":
+                mods["output_layer"] = dict(items)["output_layer"]
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.

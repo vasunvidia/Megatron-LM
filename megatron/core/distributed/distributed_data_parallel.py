@@ -600,6 +600,25 @@ class DistributedDataParallel(_BaseDataParallel):
 
         self._setup_deferred_wgrads()
 
+        # wgrad_stream: grad reduces issued from the shared WGRAD stream (wgrad_stream.py).
+        self.wgrad_stream = None
+        if self.ddp_config.wgrad_stream:
+            from .wgrad_stream import get_or_create_wgrad_stream
+
+            self.wgrad_stream = get_or_create_wgrad_stream()
+            for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+                bucket_group.wgrad_stream = self.wgrad_stream
+            # The weight-gradient producers issue their GEMMs on the WGRAD stream.
+            from .wgrad_stream import attach_wgrad_stream_producers
+
+            attach_wgrad_stream_producers(
+                self.wgrad_stream, self.module, config, self.ddp_config, self.param_to_bucket_group
+            )
+            if self.ddp_config.wgrad_stream_capture_priority is not None:
+                from ..full_cuda_graph import set_shared_capture_stream_priority
+
+                set_shared_capture_stream_priority(self.ddp_config.wgrad_stream_capture_priority)
+
     def enable_forward_pre_hook(self):
         """
         Enable forward pre-hooks needed for param all-gather overlap with forward compute.
@@ -943,6 +962,11 @@ class DistributedDataParallel(_BaseDataParallel):
                         for deferred in deferred_wgrads.values()
                     ),
                 )
+        wgrad_stream = getattr(self, 'wgrad_stream', None)
+        if wgrad_stream is not None:
+            # Everything issued on the WGRAD stream rejoins the compute stream before it waits
+            # on (or, in the first batch, issues) the grad reduces.
+            wgrad_stream.join()
         if self._overwrite_main_grad and len(self._main_grad_written) != len(self.params_with_grad):
             # Without the zero fill, a main_grad nobody wrote still holds an old gradient.
             names = {param: name for name, param in self.module.named_parameters()}

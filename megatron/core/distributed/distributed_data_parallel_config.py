@@ -342,6 +342,53 @@ class DistributedDataParallelConfig:
     FSDP units, such as models with hybrid architectures (e.g. Mamba and MoE).
     """
 
+    wgrad_stream: bool = False
+    """If true, every bucket group's gradient reduce-scatter / all-reduce is issued from one
+       low-priority side stream, the WGRAD stream (megatron/core/distributed/wgrad_stream.py),
+       after it waited on the compute stream, and the compute stream joins the WGRAD stream at
+       the end of the backward (`finish_grad_sync`). Weight-gradient producers can then issue
+       their GEMMs on the WGRAD stream as soon as their inputs are ready, without the backward's
+       dgrad chain waiting for them; the collectives still wait for them. Requires
+       overlap_grad_reduce, a single distributed-optimizer instance and no Megatron-FSDP.
+       Off: unchanged."""
+
+    wgrad_stream_capture_priority: Optional[int] = -1
+    """With `wgrad_stream`: the CUDA stream priority (torch convention, lower = higher) of the
+       full-iteration CUDA graph's capture stream, i.e. of the dgrad chain in the captured
+       iteration. -1 (one above the default, the WGRAD stream's) lets the chain's kernels win
+       the SMs over pending wgrad work. None leaves the capture stream unchanged."""
+
+    wgrad_stream_dense: bool = True
+    """With `wgrad_stream`: the wgrad GEMMs of Transformer Engine Linear / LayerNormLinear
+       modules outside the MoE experts (attention qkv / proj, dense MLP) run on the WGRAD
+       stream (needs gradient_accumulation_fusion)."""
+
+    wgrad_stream_experts: bool = True
+    """With `wgrad_stream`: the grouped wgrad GEMMs of the MoE experts (Transformer Engine
+       GroupedLinear modules and the te.ops GroupedLinear ops of the fused grouped MLP) run on
+       the WGRAD stream."""
+
+    wgrad_stream_router: bool = True
+    """With `wgrad_stream`: the MoE router's gating-linear wgrad runs on the WGRAD stream."""
+
+    wgrad_stream_output_layer_chunks: int = 1
+    """With `wgrad_stream`, the GPT output layer's wgrad (Megatron's fused accumulation path):
+       0 keeps it on the compute stream; 1 runs the same single GEMM on the WGRAD stream
+       (bitwise equal); N > 1 splits it into N blocks of vocabulary rows, issued one after each
+       layer's FC2 wgrad and the rest before the output weight's grad reduce (not bitwise: other
+       GEMM kernels). See also TransformerConfig.output_layer_late_grad_reduce."""
+
+    wgrad_stream_keep_alive_layers: int = 2
+    """With `wgrad_stream`: the inputs of the wgrads issued on the WGRAD stream are released
+       (the compute stream waits on their completion) once this many newer layers (FC2 wgrads)
+       were issued, and all at the end of the backward. Larger: fewer cross-stream waits, more
+       memory held."""
+
+    wgrad_stream_hold: Tuple[str, ...] = ()
+    """With `wgrad_stream`: wgrad roles ("qkv", "proj", "fc1", "fc2", "router") issued one wgrad
+       later than their dgrad producer (at the next wgrad's issue), e.g. ("proj",) releases the
+       attention-projection wgrad under the norm backward instead of the attention backward."""
+
     hfsdp_param_gather_overlap: bool = False
     """If true, pipeline HFSDP parameter gathers across the DP-Outer and DP-Inner
     communication domains. DP-Inner retains its size-based prefetch policy, while
@@ -380,6 +427,7 @@ class DistributedDataParallelConfig:
             self.fsdp_double_buffer = True
         if self.use_megatron_fsdp and self.megatron_fsdp_version == 1 and self.nccl_ub:
             self.fsdp_double_buffer = True
+        self.wgrad_stream_hold = tuple(self.wgrad_stream_hold)
 
     def validate(self) -> None:
         """Check user settings without mutation, including edits after construction.
@@ -465,6 +513,26 @@ class DistributedDataParallelConfig:
             assert (
                 not self.use_megatron_fsdp
             ), "max_in_flight_grad_reduces applies to DistributedDataParallel bucket groups only"
+
+        if self.wgrad_stream:
+            unsupported = {
+                "overlap_grad_reduce=False": not self.overlap_grad_reduce,
+                "num_distributed_optimizer_instances > 1": (
+                    self.num_distributed_optimizer_instances > 1
+                ),
+                "use_megatron_fsdp": self.use_megatron_fsdp,
+                "delay_wgrad_compute": self.delay_wgrad_compute,
+            }
+            enabled = [name for name, value in unsupported.items() if value]
+            if enabled:
+                raise ValueError("wgrad_stream is not supported with: " + ", ".join(enabled))
+        if self.wgrad_stream_output_layer_chunks < 0:
+            raise ValueError("wgrad_stream_output_layer_chunks must be >= 0")
+        if self.wgrad_stream_keep_alive_layers < 0:
+            raise ValueError("wgrad_stream_keep_alive_layers must be >= 0")
+        unknown = set(self.wgrad_stream_hold) - {"qkv", "proj", "fc1", "fc2", "router"}
+        if unknown:
+            raise ValueError(f"wgrad_stream_hold: unknown wgrad roles {sorted(unknown)}")
 
     def resolve_bucket_size(self, *, num_parameters: int, data_parallel_size: int) -> None:
         """Resolve buckets in place after model construction and process-group setup.
