@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import logging
 import warnings
+import weakref
 from abc import ABC
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -25,6 +26,11 @@ from megatron.core import parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
+from megatron.core.fusions.fused_add_rmsnorm_nvfp4 import (
+    fused_add_rmsnorm,
+    is_fused_add_rmsnorm_nvfp4_enabled,
+    rmsnorm_consumer,
+)
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.fusions.fused_pre_mlp_rmsnorm import (
     HAVE_TE_FUSED_NORM_BWD,
@@ -36,6 +42,7 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.cuda_graphs import is_graph_capturing
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.mlp import MLP
@@ -549,6 +556,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         # [Module 9: BiasDropoutFusion]
         self.mlp_bda = build_module(submodules.mlp_bda)
+        # Next layer of the block, for the fused residual add + RMSNorm of its QKV projection
+        self._next_layer_ref: Optional[weakref.ReferenceType] = None
 
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
 
@@ -1353,9 +1362,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                         attention_output_with_bias[0], residual, handoff
                     )
                 else:
-                    hidden_states = self.self_attn_bda(
-                        self.training, self.config.bias_dropout_fusion
-                    )(attention_output_with_bias, residual, self.hidden_dropout)
+                    hidden_states = self._fused_add_rmsnorm(
+                        attention_output_with_bias, residual, consumer="mlp"
+                    )
+                    if hidden_states is None:
+                        hidden_states = self.self_attn_bda(
+                            self.training, self.config.bias_dropout_fusion
+                        )(attention_output_with_bias, residual, self.hidden_dropout)
         nvtx_range_pop(suffix="self_attn_bda")
 
         # Delay the offload of the attention norm until after the self_attn_bda has been computed
@@ -2059,9 +2072,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 )
         else:
             with self.bias_dropout_add_exec_handler():
-                hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)(
-                    mlp_output_with_bias, residual, self.hidden_dropout
+                hidden_states = self._fused_add_rmsnorm(
+                    mlp_output_with_bias, residual, consumer="next_layer"
                 )
+                if hidden_states is None:
+                    hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)(
+                        mlp_output_with_bias, residual, self.hidden_dropout
+                    )
         nvtx_range_pop(suffix="mlp_bda")
         # Delay the offload of the mlp norm until after the mlp_bda has been computed
         # because the residual is needed in the mlp_bda.
@@ -2157,6 +2174,45 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             Tensor: The layer norm weight data.
         """
         return self.mlp.linear_fc1.layer_norm_weight.data
+
+    def set_next_layer(self, next_layer: Optional["TransformerLayer"]) -> None:
+        """Set the layer that consumes this layer's output, for the fused residual add + RMSNorm
+        (see megatron/core/fusions/fused_add_rmsnorm_nvfp4.py)."""
+        self._next_layer_ref = weakref.ref(next_layer) if next_layer is not None else None
+
+    def _fused_add_rmsnorm(
+        self, output_with_bias: tuple[Tensor, Tensor | None], residual: Tensor, consumer: str
+    ) -> Optional[Tensor]:
+        """Residual add with the RMSNorm + NVFP4 amaxes of its consumer precomputed by TE.
+
+        ``consumer`` is "mlp" (FC1 of this layer's MLP) or "next_layer" (QKV projection of the
+        next layer). Returns None when the fusion does not apply; the caller then runs the
+        bias-dropout-add.
+        """
+        if not is_fused_add_rmsnorm_nvfp4_enabled(self.config):
+            return None
+        # The fused add reads the consumer's norm weight before the consumer's forward pre-hook
+        # waits for its overlapped param all-gather. fused_add_rmsnorm waits for it instead, but a
+        # per-module CUDA graph capture would not replay that wait: keep the regular add there.
+        if is_graph_capturing():
+            return None
+        # Only the standard bias-dropout-add is a residual add (not e.g. the IdentityFuncOp of
+        # a layer without attention or MLP)
+        bda = self.self_attn_bda if consumer == "mlp" else self.mlp_bda
+        if bda is not get_bias_dropout_add:
+            return None
+        if consumer == "mlp":
+            if not isinstance(self.pre_mlp_layernorm, IdentityOp):
+                return None
+            linear = getattr(self.mlp, "linear_fc1", None)
+        else:
+            next_layer = self._next_layer_ref() if self._next_layer_ref is not None else None
+            if next_layer is None or not isinstance(next_layer.input_layernorm, IdentityOp):
+                return None
+            linear = getattr(next_layer.self_attention, "linear_qkv", None)
+        return fused_add_rmsnorm(
+            output_with_bias, residual, self.hidden_dropout, rmsnorm_consumer(linear)
+        )
 
     def get_qkv_layer_norm_weights(self) -> Tensor:
         """
