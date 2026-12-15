@@ -1911,6 +1911,16 @@ class TransformerConfig(ModelParallelConfig):
     moe_paged_stash: bool = False
     """If True, enable paged stash for all routed-expert activations needed for backward"""
 
+    moe_early_overflow_check: bool = False
+    """If True (with moe_expert_rank_capacity_factor, i.e. the PagedStashRunner), a training step's
+    MoE overflow flags (paged-stash overflow, dispatcher over budget, host spill) are all-reduced
+    on a side stream right after the step's last decoder forward, inside the full-iteration CUDA
+    graph when one is used, and the host reads them as soon as that all-reduce completes (an
+    external CUDA event) instead of after the whole step. The host can then enqueue the next step
+    while the backward runs. A generation number rejects flags that are not the step's, and any
+    overflow or over-budget flag falls back to the end-of-step check, so the retry is unchanged.
+    No effect with virtual pipeline model chunks or multi-token prediction."""
+
     moe_paged_stash_page_size: int = 64
     """Number of tokens per page for paged stash memory management."""
 

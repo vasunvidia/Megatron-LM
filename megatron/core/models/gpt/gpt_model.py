@@ -34,7 +34,10 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.module import GraphableMegatronModule
-from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
+from megatron.core.transformer.moe.paged_stash import (
+    attach_moe_early_overflow_check,
+    paged_stash_init_chunk_handler,
+)
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     mtp_on_this_rank,
@@ -332,6 +335,15 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             )
 
             self._setup_mtp_cuda_graphs()
+
+        if (
+            getattr(self.config, 'moe_early_overflow_check', False)
+            and not self.mtp_process
+            and self.config.virtual_pipeline_model_parallel_size is None
+        ):
+            # The MoE overflow flags after the decoder forward (read by PagedStashRunner); hooked
+            # here so that every training graph, whoever captures it, carries the flag work.
+            attach_moe_early_overflow_check(self)
 
         # Output
         if self.post_process:
