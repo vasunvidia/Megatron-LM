@@ -733,14 +733,37 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         return output, mlp_bias
 
-    def combine(self, output: torch.Tensor):
+    def combine(self, output: torch.Tensor, residual: Optional[torch.Tensor] = None):
         """Combines expert outputs via communication and adds shared expert output.
 
         This method uses the token dispatcher to combine the outputs from different
-        experts (e.g., via an All-to-All communication).
+        experts (e.g., via an All-to-All communication). With ``residual``
+        (see ``supports_fused_residual_add``) the combine kernel also adds it.
         """
+        if residual is not None:
+            return self.token_dispatcher.token_combine(output, residual=residual)
         output = self.token_dispatcher.token_combine(output)
         return output
+
+    def supports_fused_residual_add(self) -> bool:
+        """Whether ``forward(..., residual=)`` adds the residual inside the token combine
+        kernel (moe_hybridep_ep1_fused_residual_add), bitwise equal to the transformer layer's
+        bias-dropout-add without bias and dropout. Needs the HybridEP EP=1 local combine and a
+        full forward call: no shared experts, latent projections, MoE-layer recompute, partially
+        captured CUDA graph or inference dispatcher, and the standard route/dispatch/combine
+        forward (no MoE megakernel backend, no moe_training_matches_inference value pass)."""
+        return (
+            self.config.moe_hybridep_ep1_fused_residual_add
+            and self.config.moe_megakernel_backend is None
+            and not self.config.moe_training_matches_inference
+            and not self.use_shared_expert
+            and not self.config.moe_latent_size
+            and not self.moe_layer_recompute
+            and not InferenceMode.is_active()
+            and list(self.fwd_execution_map) == ["route", "expert_compute", "postprocess"]
+            and isinstance(self.token_dispatcher, MoEFlexTokenDispatcher)
+            and self.token_dispatcher.supports_fused_residual_add()
+        )
 
     def postprocess(self, output: torch.Tensor, shared_expert_output: Optional[torch.Tensor]):
         """Project the output back from latent dimension to hidden dimension after combine
@@ -784,6 +807,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        residual: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -804,6 +828,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 tokens, ``[seq_length * bsz, topk]``, replayed in place of the micro-batch's
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
+            residual (torch.Tensor, optional): The residual of the layer's bias-dropout-add,
+                shaped like ``hidden_states``. If given, the returned output is
+                ``residual + MoE output``, bitwise equal to adding it afterwards; it is added in
+                the token combine kernel when ``supports_fused_residual_add()``.
         Returns:
             A tuple containing the output tensor and the MLP bias, if any.
         """
@@ -813,6 +841,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 "are enabled without also enabling sequence parallelism."
             )
         self.select_token_dispatcher()
+        combine_residual = None
+        if residual is not None:
+            if intermediate_tensors is not None:
+                raise ValueError("A residual needs the full MoE forward (no intermediate tensors).")
+            if self.supports_fused_residual_add():
+                combine_residual = residual
 
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
@@ -841,6 +875,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
             else:
                 output = megakernel_forward(hidden_states, padding_mask)
+            if residual is not None:
+                # Not fusable here (supports_fused_residual_add): the separate add.
+                output = residual + output
             return output, None
 
         # MoE forward: route -> dispatch -> compute -> combine
@@ -891,7 +928,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 assert (
                     mlp_bias is None
                 ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
-                output = self.combine(output)
+                output = self.combine(output, residual=combine_residual)
 
                 if intermediate_tensors is not None:
                     return output, mlp_bias
@@ -908,9 +945,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             return output, mlp_bias
 
         if self.config.moe_training_matches_inference and not InferenceMode.is_active():
-            return training_matches_inference_forward(
+            outputs = training_matches_inference_forward(
                 self, custom_forward, hidden_states, intermediate_tensors, padding_mask, input_ids
             )
+            if residual is not None:
+                # Not fusable here (supports_fused_residual_add): the separate add.
+                output, mlp_bias = outputs
+                assert mlp_bias is None
+                outputs = (residual + output, mlp_bias)
+            return outputs
 
         if self.moe_layer_recompute and self.training:
             outputs = precision_aware_checkpoint(
@@ -924,6 +967,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         else:
             outputs = custom_forward(hidden_states, intermediate_tensors, padding_mask)
 
+        if residual is not None and combine_residual is None:
+            # Not fusable here: the separate add of the layer's bias-dropout-add.
+            output, mlp_bias = outputs
+            assert mlp_bias is None
+            outputs = (residual + output, mlp_bias)
         return outputs
 
     def backward_dw(self, routed_experts: bool = True, shared_experts: bool = False):
