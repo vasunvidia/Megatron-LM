@@ -10,6 +10,8 @@ flush in the middle (after which a replay must apply nothing), a state_dict flus
 flush. The reported grad norm is the previous step's. Unsupported settings are refused.
 """
 
+import gc
+
 import pytest
 import torch
 
@@ -56,6 +58,9 @@ LOSS_SCALE = 1000.0  # grad norms above clip_grad, so the grads are clipped
 
 def _reset_graph_state():
     graph = FullCudaGraphWrapper.cuda_graph.get('training')
+    # Collect unreachable CUDA graphs of earlier runs (e.g. OwnerQuantizeRunner graphs held in reference
+    # cycles) now: a cyclic GC pass inside a later capture would destroy them mid-capture and invalidate it.
+    gc.collect()
     torch.cuda.synchronize()
     FullCudaGraphWrapper.curr_iteration = {'training': 0, 'validation': 0}
     FullCudaGraphWrapper.cuda_graph = {'training': None, 'validation': None}

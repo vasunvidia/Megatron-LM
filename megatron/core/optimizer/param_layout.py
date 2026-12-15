@@ -26,19 +26,40 @@ def pad_param_start(param_start_index: int) -> int:
     return pad_to_divisor(param_start_index, 64)
 
 
-def bucket_end_divisor(data_parallel_world_size: int, pad_for_high_nccl_busbw: bool) -> int:
-    """Divisor used to pad bucket ends for DP-divisibility (and optional NCCL busbw)."""
+# owner_mxfp8_param_gather: every rank's bucket shard must be a multiple of this many elements
+# (one E8M0 scale byte per 16 elements in its scale planes; _OwnerBucket asserts it).
+OWNER_MXFP8_SHARD_MULTIPLE = 16
+
+
+def bucket_end_divisor(
+    data_parallel_world_size: int, pad_for_high_nccl_busbw: bool, owner_mxfp8: bool = False
+) -> int:
+    """Divisor used to pad bucket ends for DP-divisibility (and optional NCCL busbw).
+
+    With owner_mxfp8 (DistributedDataParallelConfig.owner_mxfp8_param_gather) the shard of every
+    rank must also be a multiple of OWNER_MXFP8_SHARD_MULTIPLE elements, i.e. the bucket a multiple
+    of 16 * DP. lcm(16 * dp, 128) == lcm(dp, 128) whenever dp divides 8, so the layout is
+    unchanged for DP <= 8 (powers of two) and only grows at larger DP (e.g. 128 -> 1024 at DP 64).
+    """
+    dp = data_parallel_world_size
+    if owner_mxfp8:
+        dp *= OWNER_MXFP8_SHARD_MULTIPLE
     if pad_for_high_nccl_busbw:
-        return math.lcm(data_parallel_world_size, 128, 2**16)
-    return math.lcm(data_parallel_world_size, 128)
+        return math.lcm(dp, 128, 2**16)
+    return math.lcm(dp, 128)
 
 
 def pad_bucket_end(
-    bucket_end_index: int, data_parallel_world_size: int, pad_for_high_nccl_busbw: bool
+    bucket_end_index: int,
+    data_parallel_world_size: int,
+    pad_for_high_nccl_busbw: bool,
+    owner_mxfp8: bool = False,
 ) -> int:
-    """Pad bucket end for DP-divisibility (and optionally high NCCL bus bandwidth)."""
+    """Pad bucket end for DP-divisibility (and optionally high NCCL bus bandwidth, and the
+    owner-MXFP8 shard multiple)."""
     return pad_to_divisor(
-        bucket_end_index, bucket_end_divisor(data_parallel_world_size, pad_for_high_nccl_busbw)
+        bucket_end_index,
+        bucket_end_divisor(data_parallel_world_size, pad_for_high_nccl_busbw, owner_mxfp8),
     )
 
 

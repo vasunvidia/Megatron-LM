@@ -126,6 +126,33 @@ class DistributedDataParallelConfig:
     receives into gradient storage whenever ``overlap_param_gather`` is enabled, even if this
     field is False."""
 
+    owner_mxfp8_param_gather: bool = False
+    """If true (distributed optimizer only), the BF16 weights selected by
+       `owner_mxfp8_param_name_patterns` become MXFP8 parameters when DDP is built: each rank
+       quantizes only its own shard of the BF16 weights after the optimizer step (with the kernels
+       the MXFP8 forward pass uses), and the param all-gather moves MXFP8 data and E8M0 scales
+       instead of BF16. The forward/backward/eval passes then use the MXFP8 parameters as they are
+       (no per-rank weight quantization). The BF16 param buffer keeps its layout and stays the
+       optimizer output, so bucket/shard layout, reduce-scatter and grad-norm order are unchanged.
+       Use with an MXFP8 recipe on the selected modules; see
+       megatron/core/distributed/owner_mxfp8_param_gather.py."""
+
+    owner_mxfp8_param_name_patterns: Tuple[str, ...] = (
+        "*.self_attention.linear_qkv.weight",
+        "*.self_attention.linear_proj.weight",
+        "*.mlp.experts.linear_fc1.weight",
+        "*.mlp.experts.linear_fc2.weight",
+    )
+    """fnmatch patterns of the parameter names converted by `owner_mxfp8_param_gather`. They must
+       name weights of Transformer Engine linear layers (te.Linear / te.LayerNormLinear, or a
+       te.ops grouped linear with a single grouped weight) that run under an MXFP8 recipe."""
+
+    owner_mxfp8_quantize_cuda_graph: bool = True
+    """With `owner_mxfp8_param_gather`, replay the per-step owner-side quantize (a fixed sequence of
+       ~20 small kernels per bucket) from CUDA graphs captured at the third optimizer step,
+       instead of launching it from Python every step. The band-exchange collective stays eager
+       (no NCCL work is captured)."""
+
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""
 

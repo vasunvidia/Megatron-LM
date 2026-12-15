@@ -131,6 +131,24 @@ class DistributedDataParallel(_BaseDataParallel):
                     "reuse_grad_buf_for_mxfp8_param_ag because parameters share gradient storage."
                 )
 
+        if ddp_config.owner_mxfp8_param_gather:
+            unsupported = {
+                "use_distributed_optimizer=False": not ddp_config.use_distributed_optimizer,
+                "fp8_param_gather": ddp_config.fp8_param_gather,
+                "fp4_param_gather": ddp_config.fp4_param_gather,
+                "reuse_grad_buf_for_mxfp8_param_ag": ddp_config.reuse_grad_buf_for_mxfp8_param_ag,
+                "use_megatron_fsdp": ddp_config.use_megatron_fsdp,
+                "num_distributed_optimizer_instances > 1": (
+                    ddp_config.num_distributed_optimizer_instances > 1
+                ),
+                "grad_buffer_offload": ddp_config.grad_buffer_offload,
+            }
+            enabled = [name for name, value in unsupported.items() if value]
+            if enabled:
+                raise ValueError(
+                    "owner_mxfp8_param_gather is not supported with: " + ", ".join(enabled)
+                )
+
         if config.moe_virtual_expert_load_balance and config.fp8:
             if not ddp_config.fp8_param_gather:
                 raise ValueError(
@@ -216,6 +234,26 @@ class DistributedDataParallel(_BaseDataParallel):
             self.bucket_size = None
 
         self.param_to_bucket_group = {}
+
+        # owner_mxfp8_param_gather: replace the selected BF16 weights by MXFP8 parameters before
+        # the parameters are collected; the buffers attach their storage below.
+        self.owner_mxfp8_converted = []
+        if self.ddp_config.owner_mxfp8_param_gather:
+            from .owner_mxfp8_param_gather import (
+                convert_params_to_owner_mxfp8,
+                remap_full_param_layout,
+            )
+
+            self.owner_mxfp8_converted = convert_params_to_owner_mxfp8(
+                self.module, self.ddp_config.owner_mxfp8_param_name_patterns
+            )
+            if not self.owner_mxfp8_converted:
+                raise ValueError(
+                    "owner_mxfp8_param_gather: no parameter matches "
+                    f"{self.ddp_config.owner_mxfp8_param_name_patterns}."
+                )
+            # A layout precomputed by the caller refers to the BF16 parameter objects.
+            remap_full_param_layout(full_param_layout, self.owner_mxfp8_converted)
 
         # Collect all trainable parameters.
         param_to_name = {}
@@ -401,6 +439,18 @@ class DistributedDataParallel(_BaseDataParallel):
                 self.expert_parallel_buffers.append(buffer)
             else:
                 self.buffers.append(buffer)
+
+        if self.ddp_config.owner_mxfp8_param_gather:
+            from .owner_mxfp8_param_gather import log_owner_mxfp8_summary
+
+            log_owner_mxfp8_summary(
+                [
+                    b.owner_mx_state
+                    for b in self.buffers + self.expert_parallel_buffers
+                    if b.owner_mx_state is not None
+                ],
+                self.owner_mxfp8_converted,
+            )
 
         # In some scenarios, we want to put buckets from different buffers into a group so that
         # their communication can be aggregated. For example, when there are both fp8 buffers
