@@ -504,6 +504,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         if (
             HAVE_TE
             and isinstance(self.linear_proj, TELinear)
+            and not self.config.attention_proj_save_quantized_input
             and (
                 (
                     self.config.fp8
@@ -516,7 +517,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             # For fp8/fp4 training, the output of the fused core_attn is saved by itself, and
             # linear_proj also saves the quantized tensor of this output. Here we set the
             # linear_proj to save the original input tensors to avoid the extra memory usage of
-            # the quantized tensor.
+            # the quantized tensor. attention_proj_save_quantized_input keeps TE's default instead
+            # (the quantized column-wise input from the forward's cast is saved; no backward
+            # re-quantize).
             set_save_original_input(self.linear_proj)
 
     def _has_qk_norm(self) -> bool:

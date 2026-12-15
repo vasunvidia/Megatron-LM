@@ -54,6 +54,16 @@ def test_skip_window_layers_requires_fp8_dpa_and_window():
         )
 
 
+def test_skip_window_layers_accepts_fp4():
+    # The NVFP4 recipe's FP8 attention (fp8_dot_product_attention under fp4) is skipped the same way.
+    cfg = _config(
+        fp8=None, fp4="e2m1", fp4_recipe="nvfp4", fp8_dot_product_attention_skip_window_layers=True
+    )
+    assert cfg.fp8_dot_product_attention_skip_window_layers
+    with pytest.raises(ValueError, match="fp8_dot_product_attention_skip_window_layers"):
+        _config(fp8=None, fp8_dot_product_attention_skip_window_layers=True)
+
+
 @pytest.mark.skipif(not (torch.cuda.is_available() and fp8_available), reason=reason_for_no_fp8)
 class TestFp8DpaSkipWindowLayers:
     def setup_method(self, method):

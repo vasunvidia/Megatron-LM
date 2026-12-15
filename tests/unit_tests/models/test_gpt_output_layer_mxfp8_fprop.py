@@ -113,7 +113,7 @@ class TestConfig:
         assert self._cfg().fp8_output_proj_fprop_only is False
 
     def test_requires_fp8(self):
-        with pytest.raises(ValueError, match="fp8 mode"):
+        with pytest.raises(ValueError, match="fp8 or fp4 mode"):
             self._cfg(fp8_output_proj_fprop_only=True)
 
     def test_requires_mxfp8_recipe(self):
@@ -132,6 +132,11 @@ class TestConfig:
     @pytest.mark.parametrize("fp8", ["e4m3", "hybrid"])
     def test_accepts_mxfp8(self, fp8):
         assert self._cfg(fp8=fp8, fp8_recipe="mxfp8", fp8_output_proj_fprop_only=True)
+
+    def test_accepts_fp4(self):
+        # Under the NVFP4 recipe the output layer is outside the FP4 autocast; the MXFP8
+        # forward GEMM uses its own quantizers.
+        assert self._cfg(fp4="e2m1", fp4_recipe="nvfp4", fp8_output_proj_fprop_only=True)
 
 
 @pytest.mark.skipif(not (HAVE_TE and torch.cuda.is_available()), reason="needs TE and CUDA")
