@@ -1004,9 +1004,15 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
         """self.optimizer.step(), applying a clip coefficient deferred by clip_grad_norm."""
         clip_coeff = getattr(self, '_deferred_clip_coeff', None)
         self._deferred_clip_coeff = None
+        # MCORE_OPTIM_WEIGHT_AMAX=1: per-weight max|w| of the updated shards (param_amax.py).
+        amax_set = getattr(self, '_param_amax', None)
+        if amax_set is not None:
+            amax_set.begin_step()
         if fast_optim_step.fast_optim_step_enabled() and fast_optim_step.fused_adam_step(
-            self.optimizer, clip_coeff
+            self.optimizer, clip_coeff, amax_set=amax_set
         ):
+            if amax_set is not None:
+                amax_set.finish_step()
             return
         if clip_coeff is not None:
             apply_clip_coeff_(
@@ -1016,10 +1022,14 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
                 clip_coeff,
             )
         self.optimizer.step()
+        if amax_set is not None:
+            amax_set.finish_step()
 
     def reload_model_params(self, state_dict=None):
         if self.param_groups:
             self._copy_model_params_to_main_params(state_dict=state_dict)
+        if getattr(self, '_param_amax', None) is not None:
+            self._param_amax.refresh()
 
     @override
     def _stage_model_params_from_main_params(self) -> None:

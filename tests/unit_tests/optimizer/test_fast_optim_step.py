@@ -311,8 +311,8 @@ class TestDistributedOptimizerIntegration:
         calls = []
         real_fused_adam_step = fos.fused_adam_step
 
-        def spy(adam, grad_scale=None):
-            ok = real_fused_adam_step(adam, grad_scale)
+        def spy(adam, grad_scale=None, **kwargs):
+            ok = real_fused_adam_step(adam, grad_scale, **kwargs)
             calls.append((ok, grad_scale is not None))
             return ok
 
@@ -338,8 +338,8 @@ class TestDistributedOptimizerIntegration:
             refuse = current["it"] is not None and current["it"] % 2 == 0
             return False if refuse else real_adam_param_ok(adam, p)
 
-        def spy(adam, grad_scale=None):
-            ok = real_fused_adam_step(adam, grad_scale)
+        def spy(adam, grad_scale=None, **kwargs):
+            ok = real_fused_adam_step(adam, grad_scale, **kwargs)
             calls.append((current["it"], ok, grad_scale is not None))
             return ok
 
@@ -354,3 +354,52 @@ class TestDistributedOptimizerIntegration:
         # Clipping is active on the refused steps, so a dropped or doubled scale would show.
         assert all(run0[0][it].item() > 1.0 for it in (0, 2)), run0[0]
         self._assert_same_runs(run0, run1)
+
+    @pytest.mark.parametrize("fast", ["1", "0"])
+    def test_weight_amax_from_step(self, monkeypatch, fast):
+        """MCORE_OPTIM_WEIGHT_AMAX=1 leaves the step bitwise unchanged, and after every step each
+        weight's cached amax is exactly max |w| of the gathered updated weight, whether the fast
+        Adam kernel (fast=1) or the torch fallback (fast=0) computed the shard maxima."""
+        from megatron.core.optimizer import param_amax
+
+        monkeypatch.setattr(param_amax, "_REGISTRY", {})
+        monkeypatch.setattr(param_amax, "_SETS", [])
+        monkeypatch.setenv("MCORE_FAST_OPTIM_STEP", fast)
+        runs = {}
+        for wamax in (False, True):
+            monkeypatch.setenv("MCORE_OPTIM_WEIGHT_AMAX", "1" if wamax else "0")
+            model, optim = self._build()
+            opts = getattr(optim, "chained_optimizers", None) or [optim]
+            sets = [o._param_amax for o in opts if getattr(o, "_param_amax", None) is not None]
+            assert bool(sets) == wamax
+            weights = [p for p in model.parameters() if p.dim() == 2]
+            assert all(param_amax.lookup(p) is None for p in weights)
+            gen = torch.Generator(device='cuda').manual_seed(11 + torch.distributed.get_rank())
+            for it in range(4):
+                model.zero_grad_buffer()
+                optim.zero_grad()
+                x = torch.randn(64, 256, generator=gen, device='cuda').bfloat16()
+                loss = (model(x).float() ** 2).sum() * (10.0 if it % 2 == 0 else 1e-4)
+                loss.backward()
+                model.finish_grad_sync()
+                ok, _, _ = optim.step()
+                assert ok
+                if not wamax:
+                    continue
+                assert all(s.ready and s.steps == it + 1 for s in sets)
+                for p in weights:
+                    amax = param_amax.lookup(p)
+                    assert amax is not None
+                    ref = p.detach().float().abs().amax().reshape(1)
+                    assert _same(amax, ref), (tuple(p.shape), amax.item(), ref.item())
+            params = [p.detach().clone() for p in model.parameters()]
+            states = []
+            for o in opts:
+                for group in o.optimizer.param_groups:
+                    for p in group["params"]:
+                        st = o.optimizer.state[p]
+                        states += [st["exp_avg"], st["exp_avg_sq"], st["master_param"]]
+            runs[wamax] = (params, [s.clone() for s in states])
+        (p0, s0), (p1, s1) = runs[False], runs[True]
+        assert all(_same(a, b) for a, b in zip(p0, p1))
+        assert len(s0) == len(s1) and all(_same(a, b) for a, b in zip(s0, s1))

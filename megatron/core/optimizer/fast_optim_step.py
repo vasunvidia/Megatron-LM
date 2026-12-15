@@ -297,10 +297,12 @@ if HAVE_TRITON:
         bc2,
         eps,
         decay,
+        amax_out,
         MODE: tl.constexpr,
         HAS_SCALE: tl.constexpr,
         WRITEBACK: tl.constexpr,
         MASKED: tl.constexpr,
+        AMAX: tl.constexpr,
     ):
         if MASKED:
             msk = idx < n
@@ -353,6 +355,12 @@ if HAVE_TRITON:
             tl.store(pp + idx, p_new)
             tl.store(mp + idx, m)
             tl.store(vp + idx, v)
+        if AMAX:
+            # max |p_new| of the tile as the fp32 bit pattern of the bf16 magnitude (MCORE_OPTIM_WEIGHT_AMAX)
+            mag = p_new.to(tl.int32) & 0x7FFF
+            if MASKED:
+                mag = tl.where(msk, mag, 0)
+            tl.store(amax_out + tl.arange(0, 1), tl.max(mag, axis=0) << 16)
 
     @triton.jit
     def _adam_param_remainder_kernel(
@@ -374,6 +382,8 @@ if HAVE_TRITON:
         bc2,
         eps,
         decay,
+        amax_part_ptr,  # int32 [tiles of all launches] (AMAX only)
+        part_off,
         UG: tl.constexpr,
         UP: tl.constexpr,
         UM: tl.constexpr,
@@ -383,6 +393,7 @@ if HAVE_TRITON:
         HAS_SCALE: tl.constexpr,
         WRITEBACK: tl.constexpr,
         BLOCK: tl.constexpr,
+        AMAX: tl.constexpr = False,
     ):
         pid = tl.program_id(0)
         t = tl.load(tile_t_ptr + pid)
@@ -400,6 +411,7 @@ if HAVE_TRITON:
         omb1 = 1.0 - beta1  # FADD.FTZ(-beta, 1) in TE; exact for any beta in [0.5, 1]
         omb2 = 1.0 - beta2
         idx = tl.arange(0, BLOCK)
+        amax_out = amax_part_ptr + part_off + pid
         if n >= BLOCK:
             _adam_tile(
                 gp,
@@ -419,10 +431,12 @@ if HAVE_TRITON:
                 bc2,
                 eps,
                 decay,
+                amax_out,
                 MODE,
                 HAS_SCALE,
                 WRITEBACK,
                 False,
+                AMAX,
             )
         else:
             _adam_tile(
@@ -443,11 +457,27 @@ if HAVE_TRITON:
                 bc2,
                 eps,
                 decay,
+                amax_out,
                 MODE,
                 HAS_SCALE,
                 WRITEBACK,
                 True,
+                AMAX,
             )
+
+    @triton.jit
+    def _seg_max_kernel(part_ptr, lo_ptr, cnt_ptr, slot_ptr, out_ptr, BLOCK: tl.constexpr):
+        # out[slot[i]] = max(part[lo[i] : lo[i] + cnt[i]]) (int32, all values >= 0)
+        pid = tl.program_id(0)
+        lo = tl.load(lo_ptr + pid)
+        cnt = tl.load(cnt_ptr + pid)
+        slot = tl.load(slot_ptr + pid)
+        j = tl.arange(0, BLOCK)
+        acc = tl.zeros([BLOCK], dtype=tl.int32)
+        for i in range(0, cnt, BLOCK):
+            e = i + j
+            acc = tl.maximum(acc, tl.load(part_ptr + lo + e, mask=e < cnt, other=0))
+        tl.store(out_ptr + slot + tl.arange(0, 1), tl.max(acc, axis=0))
 
 
 # -------------------------------------------------------------------------------------------
@@ -558,6 +588,7 @@ class _ElementwisePlan:
         offs = [[0] * n_tensors for _ in range(n_lists)]
         numels = []
         tiles: Dict[bool, Tuple[List[int], List[int]]] = {}
+        tile_pos = []  # per tensor: (aligned, first tile index within its launch, tile count)
         for t in range(n_tensors):
             n = tensor_lists[0][t].numel()
             numels.append(n)
@@ -569,6 +600,7 @@ class _ElementwisePlan:
                 offs[d][t] = diffs[d] // elem[d] // unit
             tt, ti = tiles.setdefault(aligned, ([], []))
             ntiles = (n + block - 1) // block
+            tile_pos.append((aligned, len(tt), ntiles))
             tt.extend([t] * ntiles)
             ti.extend(range(ntiles))
         self.units = {
@@ -580,6 +612,40 @@ class _ElementwisePlan:
         self.launches = [
             (aligned, _i32(tt, device), _i32(ti, device)) for aligned, (tt, ti) in tiles.items()
         ]
+        # Per-tile outputs (MCORE_OPTIM_WEIGHT_AMAX): launch k writes [launch_off[k], + its tiles).
+        self.launch_off = []
+        off = 0
+        launch_base = {}
+        for aligned, tile_t, _ in self.launches:
+            self.launch_off.append(off)
+            launch_base[aligned] = off
+            off += tile_t.numel()
+        self.total_tiles = off
+        self.tensor_tiles = [(launch_base[a] + first, cnt) for a, first, cnt in tile_pos]
+        self.amax = {}  # id(ParamAmaxSet) -> (partials, seg lo, seg cnt, seg slot, slots)
+
+    def amax_tables(self, amax_set, tensors):
+        key = id(amax_set)
+        tab = self.amax.get(key)
+        if tab is None:
+            if _capturing():
+                return None
+            device = self.anchor.device
+            lo, cnt, slot = [], [], []
+            slots = []
+            for t, x in enumerate(tensors):
+                s = amax_set.slot_of_shard.get((x.data_ptr(), x.numel()))
+                if s is None:
+                    continue
+                first, n = self.tensor_tiles[t]
+                lo.append(first)
+                cnt.append(n)
+                slot.append(s)
+                slots.append(s)
+            partials = torch.zeros(max(1, self.total_tiles), dtype=torch.int32, device=device)
+            tab = (partials, _i32(lo, device), _i32(cnt, device), _i32(slot, device), slots)
+            self.amax[key] = tab
+        return tab
 
     def views(self, dtypes):
         return [self.anchor.view(dt) for dt in dtypes]
@@ -711,11 +777,15 @@ def _adam_param_ok(adam, p) -> Optional[bool]:
     return True
 
 
-def fused_adam_step(adam, grad_scale: Optional[torch.Tensor] = None) -> bool:
+def fused_adam_step(adam, grad_scale: Optional[torch.Tensor] = None, amax_set=None) -> bool:
     """Bitwise replacement of ``adam.step()`` (TE FusedAdam, store_param_remainders) that
     optionally first applies the clip-by-norm scale ``grad_scale`` (fp32 [1] tensor) to the
     gradients exactly as ``multi_tensor_scale_tensor`` would. Returns False without touching
-    anything if the configuration is not supported (caller must then do it the TE way)."""
+    anything if the configuration is not supported (caller must then do it the TE way).
+
+    ``amax_set`` (a ``param_amax.ParamAmaxSet``, MCORE_OPTIM_WEIGHT_AMAX=1): additionally write, for
+    every updated shard that has an amax slot, max |updated bf16 shard| into the set's buffer and
+    mark the slot covered (the caller zeroes the buffer before and all-reduces it after)."""
     if not fused_adam_supported(adam):
         return False
     if grad_scale is not None and (
@@ -784,7 +854,12 @@ def fused_adam_step(adam, grad_scale: Optional[torch.Tensor] = None) -> bool:
         base_g, base_p, base_m, base_v, base_r = plan.views(
             [torch.bfloat16, torch.int16, torch.float32, torch.float32, torch.int16]
         )
-        for aligned, tile_t, tile_i in plan.launches:
+        amax_tab = plan.amax_tables(amax_set, handled) if amax_set is not None else None
+        if amax_set is not None and amax_tab is None:
+            raise RuntimeError("fast optimizer step: missing amax tables under CUDA graph capture")
+        if amax_tab is not None and not amax_tab[4]:
+            amax_tab = None  # no shard of this group has an amax slot
+        for k, (aligned, tile_t, tile_i) in enumerate(plan.launches):
             ug, up, um, uv, ur = plan.units[aligned]
             _adam_param_remainder_kernel[(tile_t.numel(),)](
                 base_g,
@@ -805,6 +880,8 @@ def fused_adam_step(adam, grad_scale: Optional[torch.Tensor] = None) -> bool:
                 bc2,
                 _f32(group["eps"]),
                 _f32(group["weight_decay"]),
+                amax_tab[0] if amax_tab is not None else plan.anchor,
+                plan.launch_off[k] if amax_tab is not None else 0,
                 UG=ug,
                 UP=up,
                 UM=um,
@@ -814,6 +891,13 @@ def fused_adam_step(adam, grad_scale: Optional[torch.Tensor] = None) -> bool:
                 HAS_SCALE=grad_scale is not None,
                 WRITEBACK=writeback,
                 BLOCK=plan.block,
+                AMAX=amax_tab is not None,
                 num_warps=_ADAM_WARPS,
             )
+        if amax_tab is not None:
+            partials, seg_lo, seg_cnt, seg_slot, slots = amax_tab
+            _seg_max_kernel[(seg_lo.numel(),)](
+                partials, seg_lo, seg_cnt, seg_slot, amax_set.buf, BLOCK=1024, num_warps=4
+            )
+            amax_set.covered.update(slots)
     return True

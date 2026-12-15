@@ -544,3 +544,67 @@ def test_fast_optim_step_replays(monkeypatch, fuse_clip):
         got = run()
         for j, (a, b) in enumerate(zip(ref, got)):
             assert bytes_equal(a, b), f"fast optimizer-step tensor {j} differs on replay {i}"
+
+
+def test_fast_optim_step_weight_amax_replays(monkeypatch):
+    """MCORE_OPTIM_WEIGHT_AMAX: the per-weight max |w| that the fast Adam kernel emits replays
+    bit-exactly, equals the torch fallback of param_amax and max |w| of the updated weight, and
+    leaves the step itself unchanged."""
+    pytest.importorskip("triton")
+    te_opt = pytest.importorskip("transformer_engine.pytorch.optimizers")
+    from megatron.core.optimizer import fast_optim_step, param_amax
+
+    monkeypatch.setenv("MCORE_FAST_OPTIM_STEP", "1")
+    monkeypatch.setattr(param_amax, "_REGISTRY", {})
+    monkeypatch.setattr(param_amax, "_SETS", [])
+    seeded()
+    # 2-D weights get an amax slot (one spans many tiles, odd sizes end mid-tile); the 1-D
+    # tensor shares the launch without a slot.
+    shapes = ((2048, 2049), (33, 4097), (1, 1), (256, 256), (4097,), (7, 3))
+    params0 = [torch.randn(*s, device="cuda").bfloat16() for s in shapes]
+    grads0 = [torch.randn(*s, device="cuda").bfloat16() for s in shapes]
+
+    def run(with_amax):
+        params = [torch.nn.Parameter(p.clone(), requires_grad=False) for p in params0]
+        for p, g in zip(params, grads0):
+            p.decoupled_grad = g.clone()
+        adam = te_opt.FusedAdam(
+            params,
+            lr=1e-3,
+            weight_decay=0.1,
+            master_weights=True,
+            use_decoupled_grad=True,
+            store_param_remainders=True,
+        )
+        aset = param_amax.ParamAmaxSet(params, [(p, p) for p in params], group=None)
+        assert aset.n == len(shapes) - 1
+        out = []
+        with RacingStreams():
+            for _ in range(2):
+                aset.begin_step()
+                assert fast_optim_step.fused_adam_step(
+                    adam, None, amax_set=aset if with_amax else None
+                )
+                if with_amax:
+                    assert aset.covered == set(range(aset.n))
+                out.append(aset.buf.clone())
+        torch.cuda.synchronize()
+        out += [p.detach().clone() for p in params]
+        for p in params:
+            out += [adam.state[p][k].clone() for k in ("exp_avg", "exp_avg_sq", "master_param")]
+        return aset, params, out
+
+    aset, params, ref = run(True)
+    weights = [p for p in params if p.dim() == 2]
+    expected = torch.cat([p.detach().float().abs().amax().reshape(1) for p in weights])
+    assert bytes_equal(ref[1].view(torch.float32), expected)
+    aset.buf.zero_()
+    aset._torch_shard_amax(aset.shards)
+    assert bytes_equal(aset.buf, ref[1]), "fast-kernel amax differs from the torch fallback"
+    for i in range(1, 4):
+        got = run(True)[2]
+        for j, (a, b) in enumerate(zip(ref, got)):
+            assert bytes_equal(a, b), f"weight-amax step tensor {j} differs on replay {i}"
+    plain = run(False)[2]
+    for j, (a, b) in enumerate(zip(ref[2:], plain[2:])):
+        assert bytes_equal(a, b), f"step tensor {j} differs with the amax output on"

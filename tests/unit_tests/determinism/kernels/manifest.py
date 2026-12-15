@@ -903,6 +903,37 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_fast_optim_step.py.",
     ),
     KernelEntry(
+        name="optim_weight_amax",
+        sources=("megatron/core/optimizer/param_amax.py",),
+        tests=(
+            K + "test_optimizer_kernels.py",
+            "tests/unit_tests/optimizer/test_fast_optim_step.py",
+        ),
+        kind="dispatch",
+        notes="MCORE_OPTIM_WEIGHT_AMAX=1: per-weight max|w| from fast_optim_step's Adam kernel "
+        "(or a torch fallback) and a MAX all-reduce (order-independent); TE's "
+        "nvfp4_2d_quantize_with_amax consumes it. The amax output is replayed under contention "
+        "and checked against the fallback and max|w| in test_optimizer_kernels.py.",
+    ),
+    KernelEntry(
+        name="nvfp4_param_gather",
+        sources=("megatron/core/distributed/nvfp4_param_gather.py",),
+        tests=("tests/unit_tests/distributed/test_nvfp4_param_gather.py",),
+        kind="dispatch",
+        notes="MCORE_NVFP4_PARAM_GATHER=1: TE nvfp4_2d_shard_partial_amax / nvfp4_2d_shard_pack "
+        "/ nvfp4_2d_shard_unpack (no cross-thread accumulation); every expanded weight is "
+        "checked byte for byte against quantizing the full weight after each optimizer step.",
+    ),
+    KernelEntry(
+        name="fused_add_rmsnorm_nvfp4",
+        sources=("megatron/core/fusions/fused_add_rmsnorm_nvfp4.py",),
+        tests=("tests/unit_tests/fusions/test_fused_add_rmsnorm_nvfp4.py",),
+        kind="dispatch",
+        notes="MCORE_FUSED_ADD_RMSNORM_NVFP4=1: TE fused_add_rmsnorm_nvfp4 (residual add, "
+        "RMSNorm and NVFP4 RHT amaxes); the block forward and backward are checked bitwise "
+        "against the unfused path.",
+    ),
+    KernelEntry(
         name="tensor_metric_l2",
         sources=("megatron/training/tensor_metrics/definitions.py",),
         tests=(K + "test_optimizer_kernels.py",),

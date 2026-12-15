@@ -66,7 +66,7 @@ from ..fp8_utils import (
 from ..full_cuda_graph import FullIterationGradCopy
 from ..transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
 from ..transformer.module import MegatronModule
-from . import rounding
+from . import param_amax, rounding
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
@@ -954,6 +954,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
 
+        # MCORE_OPTIM_WEIGHT_AMAX=1: per-weight amax slots filled by the optimizer step.
+        self._param_amax = None
+        if param_amax.enabled() and config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            self._param_amax = param_amax.build_for_distributed_optimizer(self)
+
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
         Given a model param, get the index sub-range of the param that this
@@ -1306,6 +1311,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 self.load_parameter_state_from_fs_model_space(param_state)
             else:
                 raise NotImplementedError(f'Unknown sharding_type: {sharding_type}')
+
+        if getattr(self, '_param_amax', None) is not None:
+            self._param_amax.refresh()
 
     def _get_main_param_and_optimizer_states(self, model_param):
         """Return a dict containing the main param and optimizer states corresponding to the input
@@ -2912,6 +2920,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.load_parameter_state_from_dp_zero(
             state_dict, update_legacy_format=update_legacy_format
         )
+        if getattr(self, '_param_amax', None) is not None:
+            self._param_amax.refresh()
 
     def zero_grad(self, set_to_none: bool = True):
         """
