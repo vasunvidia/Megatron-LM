@@ -283,6 +283,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
+        name="fused_qkv_rope_fp8",
+        sources=("megatron/core/fusions/fused_qkv_rope_fp8.py",),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            "tests/unit_tests/fusions/test_fused_qkv_rope_fp8.py",
+        ),
+        kind="triton",
+        notes="Fused QKV RoPE + FP8 cast forward and the MCORE_FAST_QKV_ROPE_BWD RoPE backward: "
+        "elementwise rotations with unique stores. The backward replays under contention here; "
+        "both directions are checked bitwise against TE in test_fused_qkv_rope_fp8.py.",
+    ),
+    KernelEntry(
         name="fused_pad_routing_map",
         sources=("megatron/core/fusions/fused_pad_routing_map.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -308,6 +320,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
         notes="Embedding weight gradient added into main_grad from sorted per-token partial sums "
         "in a fixed order; bit-identical to PyTorch's embedding backward followed by main_grad.add_.",
+    ),
+    KernelEntry(
+        name="fused_qkv_rope_fp8_backward",
+        sources=("megatron/core/fusions/fused_qkv_rope_fp8.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="QKV RoPE backward (Triton, and TE's fused_qkv_rope_backward_with_rht_amax under "
+        "MCORE_FAST_QKV_ROPE_BWD_RHT_AMAX): elementwise with unique stores; the RHT amaxes are a "
+        "max reduction (order independent). Replayed bit for bit, output and amaxes.",
     ),
     KernelEntry(
         name="fused_moe_residual_add",

@@ -132,6 +132,8 @@ try:
 except ImportError:
     HAVE_FUSED_QKV_ROPE = False
 
+from megatron.core.fusions.fused_qkv_rope_fp8 import fused_qkv_rope_fp8_quantize
+
 try:
     from megatron.core.fusions.fused_qkv_qknorm_rope import (
         HAVE_TRITON as HAVE_FUSED_QKV_QKNORM_ROPE,
@@ -1781,9 +1783,28 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     self.config.layernorm_zero_centered_gamma,
                 )
             else:
-                query, key, value = apply_fused_qkv_rotary_pos_emb(
-                    mixed_qkv, q_pos_emb, k_pos_emb, qkv_split_arg_list
-                )
+                # With FP8 current-scaling attention, rotate and quantize Q/K/V in one fused kernel
+                # and hand FP8 tensors to core attention. Checkpointed or offloaded core attention
+                # is left on the regular path.
+                fp8_qkv = None
+                if (
+                    self.config.fused_qkv_rope_fp8_attention
+                    and self.config.context_parallel_size == 1
+                    and not (self.checkpoint_core_attention and self.training)
+                    and not (self.offload_core_attention and self.training)
+                    and hasattr(self.core_attention, "fused_qkv_rope_fp8_quantizer")
+                ):
+                    qkv_quantizer = self.core_attention.fused_qkv_rope_fp8_quantizer()
+                    if qkv_quantizer is not None:
+                        fp8_qkv = fused_qkv_rope_fp8_quantize(
+                            mixed_qkv, q_pos_emb, k_pos_emb, qkv_split_arg_list, qkv_quantizer
+                        )
+                if fp8_qkv is not None:
+                    query, key, value = fp8_qkv
+                else:
+                    query, key, value = apply_fused_qkv_rotary_pos_emb(
+                        mixed_qkv, q_pos_emb, k_pos_emb, qkv_split_arg_list
+                    )
 
             # TODO, can apply positional embedding to value_layer so it has
             # absolute positional embedding.

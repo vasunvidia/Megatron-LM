@@ -60,6 +60,11 @@ except ImportError:
     fused_qkv_qknorm_rope = fused_qkv_qknorm_rope_module = None
 
 try:
+    from megatron.core.fusions import fused_qkv_rope_fp8
+except ImportError:
+    fused_qkv_rope_fp8 = None
+
+try:
     from megatron.core.fusions import fused_mla_yarn_rope_apply as fused_mla_rope_module
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
         fused_mla_rope_inplace,
@@ -407,6 +412,53 @@ def test_fused_qkv_qknorm_rope_replays(num_query_heads_per_group, strided, bwd_t
         what="fused_qkv_qknorm_rope",
     )
     assert len(grads) == 3  # mixed_qkv and both norm weights
+
+
+# --- fused QKV RoPE backward ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rht_amax", [False, True])
+def test_fused_qkv_rope_backward_replays(rht_amax):
+    fused_qkv = fused_qkv_rope_fp8
+    if fused_qkv is None or not fused_qkv.HAVE_TE:
+        pytest.skip("needs Transformer Engine")
+    if rht_amax and (not fused_qkv.HAVE_TE_RHT_AMAX or torch.cuda.get_device_capability()[0] < 10):
+        pytest.skip("needs TE with precomputed NVFP4 RHT amaxes and compute capability 10.0+")
+    from transformer_engine.pytorch.attention.rope import RotaryPositionEmbedding
+
+    seeded()
+    s, b, g, hq, d = 512, 2, 8, 4, 128
+    split = [hq * d, d, d]
+    grads = (
+        torch.randn(s, b, g * hq, d, device="cuda", dtype=torch.bfloat16),
+        torch.randn(s, b, g, d, device="cuda", dtype=torch.bfloat16),
+        torch.randn(s, b, g, d, device="cuda", dtype=torch.bfloat16),
+    )
+    freqs = RotaryPositionEmbedding(d, rotary_base=500000)(s).contiguous()
+    cos, sin = fused_qkv._trig_tables(freqs)
+
+    if rht_amax:
+        from transformer_engine.pytorch import precomputed_rht_amax
+
+        def fn(gq, gk, gv):
+            out = precomputed_rht_amax.fused_qkv_rope_backward_with_rht_amax(
+                gq, gk, gv, cos, sin, split
+            )
+            (entry,) = precomputed_rht_amax._grad_entries.values()
+            precomputed_rht_amax._clear()
+            return out, entry.amax
+
+    else:
+
+        def fn(gq, gk, gv):
+            return fused_qkv.qkv_rope_backward(gq, gk, gv, cos, sin, split)
+
+    outputs, _ = assert_replays_bit_exact(
+        fn, grads, backward=False, contention=True, what="fused QKV RoPE backward"
+    )
+    reference = fused_qkv.qkv_rope_backward(*grads, cos, sin, split)
+    out = outputs["out[0]"] if rht_amax else outputs["out"]
+    assert bytes_equal(out, reference)
 
 
 # --- MLA YaRN RoPE --------------------------------------------------------------------------
@@ -861,3 +913,33 @@ def test_native_mhc_dtype_casts_replay_fwd_bwd(eps_inside_sqrt):
         replays=3,
         what="eager mHC proj_rms with BF16 saved input",
     )
+
+
+# --- Fused QKV RoPE + FP8: Triton RoPE backward ---------------------------------------------
+
+
+@pytest.mark.parametrize("seq_length, groups, q_per_group", [(4096, 8, 4), (37, 3, 3)])
+def test_qkv_rope_backward_replays(seq_length, groups, q_per_group):
+    """MCORE_FAST_QKV_ROPE_BWD: per-element rotations with unique stores replay bit-exactly."""
+    from transformer_engine.pytorch.attention.rope import RotaryPositionEmbedding
+
+    from megatron.core.fusions.fused_qkv_rope_fp8 import _trig_tables, qkv_rope_backward
+
+    seeded()
+    head_dim, batch = 128, 2
+    split = [q_per_group * head_dim, head_dim, head_dim]
+    freqs = RotaryPositionEmbedding(head_dim, rotary_base=500000)(seq_length).contiguous()
+    cos, sin = _trig_tables(freqs)
+    inputs = (
+        torch.randn(seq_length, batch, groups * q_per_group, head_dim, device="cuda").bfloat16(),
+        torch.randn(seq_length, batch, groups, head_dim, device="cuda").bfloat16(),
+        torch.randn(seq_length, batch, groups, head_dim, device="cuda").bfloat16(),
+    )
+    outputs, _ = assert_replays_bit_exact(
+        lambda gq, gk, gv: qkv_rope_backward(gq, gk, gv, cos, sin, split),
+        inputs,
+        backward=False,
+        contention=True,
+        what="qkv_rope_backward",
+    )
+    assert outputs["out"].shape == (seq_length, batch, groups, sum(split))
