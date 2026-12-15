@@ -2770,6 +2770,9 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                     f"Currently set to: {os.getenv('NVTE_ALLOW_NONDETERMINISTIC_ALGO', 'not set')}."
                 )
 
+        # Sliding-window layers may run core attention outside the FP8 autocast
+        # (fp8_dot_product_attention_skip_window_layers); see _forward.
+        self.fp8_dpa_skipped = False
         if is_layer_window_attention(
             config.window_size, config.window_attn_skip_freq, layer_number
         ):
@@ -2779,6 +2782,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 "sliding window attention."
             )
             extra_kwargs["window_size"] = config.window_size
+            self.fp8_dpa_skipped = self.config.fp8_dot_product_attention_skip_window_layers
 
         if is_te_min_version("1.10.0"):
             # TE 1.10.0 introduces the ability to set the different k and v channels
@@ -2968,7 +2972,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         bf16_backward: Optional[bool] = None,
     ) -> torch.Tensor:
         """Forward."""
-        with self._temporary_runtime_context_parallel_group(packed_seq_params):
+        high_precision = fp8_autocast(enabled=False) if self.fp8_dpa_skipped else nullcontext()
+        with self._temporary_runtime_context_parallel_group(packed_seq_params), high_precision:
             return self._forward(
                 query,
                 key,
