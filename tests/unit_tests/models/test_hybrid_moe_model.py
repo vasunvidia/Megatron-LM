@@ -155,6 +155,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "fp8_amax_compute_algo": "most_recent",
     "fp8_amax_history_len": 1,
     "fp8_dot_product_attention": False,
+    "fp8_dot_product_attention_skip_window_layers": False,
     "fp8_interval": 1,
     "fp8_margin": 0,
     "fp8_multi_head_attention": False,
