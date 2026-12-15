@@ -26,6 +26,12 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+from megatron.core.fusions.fused_pre_mlp_rmsnorm import (
+    HAVE_TE_FUSED_NORM_BWD,
+    AttnBdaWithProjGrad,
+    ProjGradHandoff,
+    pre_mlp_rmsnorm_fused_grad,
+)
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -470,6 +476,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             name=(name + ".self_attention") if name is not None else None,
         )
 
+        # fused_residual_input_layernorm: the self-attention residual comes from linear_qkv
+        self._attn_residual_from_qkv = (
+            self._enable_qkv_residual_capture() if config.fused_residual_input_layernorm else False
+        )
+
         # [Module 3: BiasDropoutFusion]
         self.self_attn_bda = build_module(submodules.self_attn_bda)
 
@@ -584,6 +595,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         self._set_offload_modules()
         self.off_interface = _get_offloading_interface()
         self.mlp_norm_manager = None
+        # fused_pre_mlp_norm_proj_grad / fused_pre_mlp_norm_router_grad
+        self._fused_pre_mlp_norm_grad = (
+            self.config.fused_pre_mlp_norm_proj_grad or self.config.fused_pre_mlp_norm_router_grad
+        ) and self._enable_fused_pre_mlp_norm_grad()
+        self._pending_proj_grad_handoff = None
         # @jcasper how should we handle nvfuser?
         # Set bias+dropout+add fusion grad_enable execution handler.
         # TORCH_MAJOR = int(torch.__version__.split('.')[0])
@@ -749,6 +765,151 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         return attention_output_with_bias, self.attn_norm_manager, residual
 
+    def _enable_qkv_residual_capture(self) -> bool:
+        """Set up fused_residual_input_layernorm: the input layernorm must be fused into the
+        self-attention's linear_qkv (a TE LayerNormLinear that can return its input), outside
+        Transformer Engine CUDA graphs of the layer. Otherwise the option stays off (warned)."""
+        linear_qkv = getattr(self.self_attention, "linear_qkv", None)
+        enable = getattr(linear_qkv, "enable_residual_input_capture", None)
+        why = None
+        if not isinstance(self.input_layernorm, IdentityOp):
+            why = "the input layernorm is not fused into linear_qkv"
+        elif enable is None:
+            why = f"linear_qkv ({type(linear_qkv).__name__}) cannot return its input"
+        elif self.config.cuda_graph_impl == "transformer_engine":
+            why = "cuda_graph_impl='transformer_engine' is not supported"
+        elif not enable():
+            why = "Transformer Engine's LayerNormLinear lacks return_layernorm_input"
+        if why is not None:
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                f"fused_residual_input_layernorm is off for layer {self.layer_number}: {why}.",
+            )
+            return False
+        return True
+
+    def _enable_fused_pre_mlp_norm_grad(self) -> bool:
+        """Set up fused_pre_mlp_norm_proj_grad / fused_pre_mlp_norm_router_grad: the pre-MLP
+        norm must be the fused-residual TE RMSNorm (fused_residual_rmsnorm), without recompute,
+        offloading or Transformer Engine CUDA graphs of the layer, and TE must provide
+        rmsnorm_bwd_fused. Otherwise both options stay off (warned)."""
+        why = None
+        if not HAVE_TE_FUSED_NORM_BWD:
+            why = "Transformer Engine lacks rmsnorm_bwd_fused"
+        elif not self._pre_mlp_layernorm_returns_residual:
+            why = "the pre-MLP layernorm is not the fused-residual RMSNorm (fused_residual_rmsnorm)"
+        elif not all(hasattr(self.pre_mlp_layernorm, a) for a in ("weight", "eps")):
+            why = f"pre_mlp_layernorm ({type(self.pre_mlp_layernorm).__name__}) is not a TE RMSNorm"
+        elif self.recompute_pre_mlp_layernorm:
+            why = "the pre-MLP layernorm is recomputed"
+        elif self.offload_mlp_norm:
+            why = "the pre-MLP layernorm input is offloaded"
+        elif self.config.cuda_graph_impl == "transformer_engine":
+            why = "cuda_graph_impl='transformer_engine' is not supported"
+        elif self.config.fp32_residual_connection:
+            why = "fp32_residual_connection is not supported"
+        if why is not None:
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                f"fused_pre_mlp_norm_proj_grad/router_grad are off for layer "
+                f"{self.layer_number}: {why}.",
+            )
+            return False
+        return True
+
+    def _proj_grad_handoff(self, attention_output_with_bias, residual):
+        """A ProjGradHandoff for this forward when linear_proj's MXFP8 gradient can come from the
+        pre-MLP norm backward (fused_pre_mlp_norm_proj_grad), else None."""
+        if not (self._fused_pre_mlp_norm_grad and self.config.fused_pre_mlp_norm_proj_grad):
+            return None
+        x, bias = attention_output_with_bias
+        if not (
+            self.training
+            and torch.is_grad_enabled()
+            and bias is None
+            and self.hidden_dropout == 0.0
+            and isinstance(x, torch.Tensor)
+            and x.requires_grad
+            and x.dtype == torch.bfloat16
+            and residual.dtype == torch.bfloat16
+            and x.shape == residual.shape
+            and not getattr(self, "_input_layernorm_checkpoint_active", False)
+            and not self.offload_mlp_norm
+            and not getattr(self.self_attention, "offload_attn_proj", False)
+            and not self.config.tp_comm_overlap
+        ):
+            return None
+        linear_proj = getattr(self.self_attention, "linear_proj", None)
+        if not getattr(linear_proj, "fp8", False) or getattr(linear_proj, "use_bias", True):
+            return None
+        if getattr(linear_proj, "sequence_parallel", False) and self.pg_collection.tp.size() > 1:
+            return None
+        fp8_recipe = getattr(linear_proj, "fp8_meta", {}).get("recipe")
+        if (
+            fp8_recipe is None
+            or not fp8_recipe.mxfp8()
+            or getattr(fp8_recipe, "backward_override", None) is not None
+        ):
+            return None
+        try:
+            from transformer_engine.pytorch.constants import FP8BwdTensorIdx
+            from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+            quantizer = linear_proj.quantizers["scaling_bwd"][FP8BwdTensorIdx.GRAD_OUTPUT1]
+        except (ImportError, AttributeError, KeyError, IndexError, TypeError):
+            return None
+        if not isinstance(quantizer, MXFP8Quantizer):
+            return None
+        quantizer = quantizer.copy()
+        quantizer.internal = False  # a torch.Tensor, so it can be an autograd gradient
+        quantizer.set_usage(rowwise=True, columnwise=True)
+        return ProjGradHandoff(quantizer)
+
+    def _fused_pre_mlp_norm(self, hidden_states: Tensor, split_router_input: bool):
+        """(y, y_router or None, residual) of the pre-MLP RMSNorm through
+        PreMlpRMSNormFusedGrad, or None when the regular path runs."""
+        handoff = self._pending_proj_grad_handoff
+        self._pending_proj_grad_handoff = None
+        if handoff is not None and handoff.bda_output is not hidden_states:
+            handoff = None
+        if handoff is None and not split_router_input:
+            return None
+        if not (
+            self.training
+            and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+            and hidden_states.dtype == torch.bfloat16
+            and self._get_residual_connection_for_mlp(operation="read") is None
+        ):
+            return None
+        norm = self.pre_mlp_layernorm
+        margins = getattr(norm, "_sm_margins", None) or {}
+        sm_margins = (int(margins.get("forward", 0)), int(margins.get("backward", 0)))
+        return pre_mlp_rmsnorm_fused_grad(
+            hidden_states,
+            norm.weight,
+            float(norm.eps),
+            bool(getattr(norm, "zero_centered_gamma", False)),
+            sm_margins,
+            split_router_input,
+            handoff,
+        )
+
+    def _residual_from_qkv(self, residual: Tensor, attn_state) -> Tensor:
+        """The self-attention residual for fused_residual_input_layernorm: linear_qkv's alias of
+        its input when that input is the residual itself, so the residual gradient is accumulated
+        in linear_qkv's layernorm backward; else (e.g. an FP32 residual, a residual connection
+        module or an eval forward) the residual unchanged."""
+        captured = self.self_attention.linear_qkv.pop_residual_input()
+        if captured is None or attn_state:
+            return residual
+        source, alias = captured
+        if source is not residual or self._get_residual_connection_for_self_attention("write"):
+            return residual
+        return alias
+
     def supports_two_stage_attention(self) -> bool:
         """Return whether this is an attention-only layer that supports two-stage execution."""
         return (
@@ -877,6 +1038,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 sequence_len_offset=sequence_len_offset,
             )
         nvtx_range_pop(suffix="self_attention")
+        if self._attn_residual_from_qkv:
+            residual = self._residual_from_qkv(residual, attn_state)
 
         return self.attention_bda_and_cross_attention(
             attention_output_with_bias,
@@ -919,6 +1082,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             )
         nvtx_range_pop(suffix="self_attention")
+        if self._attn_residual_from_qkv:
+            residual = self._residual_from_qkv(residual, attn_state)
 
         return attention_intermediate, residual, context, attn_state
 
@@ -1149,6 +1314,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
+        handoff = None
         nvtx_range_push(suffix="self_attn_bda")
         if using_fused_tp_inference_kernel:
             # In inference optimized transformer layer, there is no bias and dropout
@@ -1178,10 +1344,18 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     recompute_context=write_recompute_context,
                 )
         else:
+            handoff = self._proj_grad_handoff(attention_output_with_bias, residual)
             with self.bias_dropout_add_exec_handler():
-                hidden_states = self.self_attn_bda(self.training, self.config.bias_dropout_fusion)(
-                    attention_output_with_bias, residual, self.hidden_dropout
-                )
+                if handoff is not None:
+                    # fused_pre_mlp_norm_proj_grad: residual + x whose backward gives linear_proj
+                    # the MXFP8 gradient written by the pre-MLP norm backward
+                    hidden_states = AttnBdaWithProjGrad.apply(
+                        attention_output_with_bias[0], residual, handoff
+                    )
+                else:
+                    hidden_states = self.self_attn_bda(
+                        self.training, self.config.bias_dropout_fusion
+                    )(attention_output_with_bias, residual, self.hidden_dropout)
         nvtx_range_pop(suffix="self_attn_bda")
 
         # Delay the offload of the attention norm until after the self_attn_bda has been computed
@@ -1191,6 +1365,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             hidden_states, forced_released_tensors=forced_released_tensors
         )
         self.attn_norm_manager = None
+        self._pending_proj_grad_handoff = None
+        if handoff is not None and not using_fused_tp_inference_kernel:
+            handoff.bda_output = hidden_states  # picked up by the next pre-MLP layernorm
+            self._pending_proj_grad_handoff = handoff
         return hidden_states
 
     def _run_cross_attention(self, hidden_states, context, context_mask, inference_context):
@@ -1357,6 +1535,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         hidden_states,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
+        split_router_input: bool = False,
     ):
         """Run pre-MLP layernorm (with optional recompute and offload), unpack a
         tuple-output layernorm, and apply the fp32-residual cast.
@@ -1367,7 +1546,19 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             extra intermediates (e.g. mHC ``mlp_h_res`` / ``mlp_hc_h_post``)
             through to ``_apply_mlp_bda_step``. A configured residual connection
             uses it for the corresponding write state; otherwise base returns ``()``.
+            With ``split_router_input`` (fused_pre_mlp_norm_router_grad) and the fused pre-MLP
+            norm active, ``pre_mlp_layernorm_output`` is the pair ``(output, router_input)``.
         """
+        if self._fused_pre_mlp_norm_grad:
+            fused = None
+            if residual_stream_recompute_context is None and mhc_recompute_manager is None:
+                fused = self._fused_pre_mlp_norm(hidden_states, split_router_input)
+            self._pending_proj_grad_handoff = None
+            if fused is not None:
+                output, router_input, residual = fused
+                if split_router_input:
+                    return (output, router_input), residual, ()
+                return output, residual, ()
         residual_connection = self._get_residual_connection_for_mlp(operation="read")
         recompute_context = (
             residual_stream_recompute_context if residual_connection is not None else None
@@ -1475,18 +1666,25 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         """
         if residual_stream_recompute_context is None:
             pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-                hidden_states
+                hidden_states,
+                split_router_input=self._split_router_input(packed_seq_params, inference_context),
             )
         else:
             pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
                 hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
             )
+        # fused_pre_mlp_norm_router_grad: the router's own output of the pre-MLP norm
+        moe_router_input = None
+        if isinstance(pre_mlp_layernorm_output, tuple):
+            pre_mlp_layernorm_output, moe_router_input = pre_mlp_layernorm_output
 
         pre_mlp_layernorm_output, padding_mask, input_ids, moe_unflatten_mbs = (
             self._maybe_unflatten_for_moe(
                 pre_mlp_layernorm_output, padding_mask, input_ids, packed_seq_params
             )
         )
+        if moe_unflatten_mbs is not None:
+            moe_router_input = None  # not reshaped alike: the router takes the expert input
 
         # moe_hybridep_ep1_fused_residual_add: the MoE combine kernel adds the residual, and the
         # bias-dropout-add below is skipped.
@@ -1501,6 +1699,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
             **({"moe_residual": residual} if fused_residual_add else {}),
+            **({"moe_router_input": moe_router_input} if moe_router_input is not None else {}),
         )
 
         if moe_unflatten_mbs is not None:
@@ -1564,6 +1763,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             and self.mlp.supports_fused_residual_add()
         )
 
+    def _split_router_input(self, packed_seq_params, inference_context) -> bool:
+        """Whether the MoE router gets its own output of the pre-MLP norm
+        (fused_pre_mlp_norm_router_grad): a directly called MoE layer in training."""
+        return bool(
+            self._fused_pre_mlp_norm_grad
+            and self.config.fused_pre_mlp_norm_router_grad
+            and self.is_moe_layer
+            and self.training
+            and inference_context is None
+            and packed_seq_params is None
+            and not self.recompute_mlp
+            and self.config.mlp_chunks_for_training <= 1
+            and getattr(self.mlp, "supports_router_input", lambda: False)()
+        )
+
     def _run_mlp(
         self,
         pre_mlp_layernorm_output: Tensor,
@@ -1573,6 +1787,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         input_ids: Optional[Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         moe_residual: Optional[Tensor] = None,
+        moe_router_input: Optional[Tensor] = None,
     ):
         """Execute the MLP submodule with the appropriate variant.
 
@@ -1617,6 +1832,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 self.recompute_mlp or should_chunk_mlp_for_prefill or should_chunk_mlp_for_training
             ), "the MLP residual is fused only into a directly called MoE layer"
             moe_kwargs["residual"] = moe_residual
+        if moe_router_input is not None:
+            # fused_pre_mlp_norm_router_grad
+            assert self.is_moe_layer and not (
+                self.recompute_mlp or should_chunk_mlp_for_prefill or should_chunk_mlp_for_training
+            ), "a separate router input is passed only to a directly called MoE layer"
+            moe_kwargs["router_input"] = moe_router_input
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(

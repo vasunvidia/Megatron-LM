@@ -799,6 +799,17 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
+    def supports_router_input(self) -> bool:
+        """Whether ``forward`` accepts a separate ``router_input``: the plain route -> dispatch
+        -> compute -> combine forward, called directly (no megakernel, no recompute of the layer,
+        no training-matches-inference path, no partial CUDA-graph execution)."""
+        return (
+            self.config.moe_megakernel_backend is None
+            and not self.config.moe_training_matches_inference
+            and not (self.moe_layer_recompute and self.training)
+            and list(self.fwd_execution_map) == ["route", "expert_compute", "postprocess"]
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -808,6 +819,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
         residual: Optional[torch.Tensor] = None,
+        router_input: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -832,6 +844,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 shaped like ``hidden_states``. If given, the returned output is
                 ``residual + MoE output``, bitwise equal to adding it afterwards; it is added in
                 the token combine kernel when ``supports_fused_residual_add()``.
+            router_input (torch.Tensor, optional): The router's input when it is a separate
+                tensor holding the same values as ``hidden_states`` (a second output of the
+                preceding norm, fused_pre_mlp_norm_router_grad), so the router's input gradient
+                reaches the norm backward on its own. Only where ``supports_router_input()``.
         Returns:
             A tuple containing the output tensor and the MLP bias, if any.
         """
@@ -847,6 +863,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 raise ValueError("A residual needs the full MoE forward (no intermediate tensors).")
             if self.supports_fused_residual_add():
                 combine_residual = residual
+        if router_input is not None:
+            if intermediate_tensors is not None or not self.supports_router_input():
+                raise ValueError("A separate router input needs the plain full MoE forward.")
+            if router_input.shape != hidden_states.shape:
+                raise ValueError("The router input must be shaped like hidden_states.")
 
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
@@ -892,7 +913,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                         shared_expert_output = self.shared_experts_compute(layer_input)
 
                     probs, routing_map = self.route(
-                        layer_input,
+                        layer_input if router_input is None else router_input,
                         padding_mask,
                         input_ids,
                         packed_seq_params=packed_seq_params,
