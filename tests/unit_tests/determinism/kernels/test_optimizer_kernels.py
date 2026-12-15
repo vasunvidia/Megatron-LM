@@ -494,3 +494,53 @@ def test_bf16_master_copy_replays(recipe):
     assert_replays_bit_exact(
         copy, masters, replays=4, backward=False, contention=True, what=f"{recipe} master copy"
     )
+
+
+@pytest.mark.parametrize("fuse_clip", [False, True])
+def test_fast_optim_step_replays(monkeypatch, fuse_clip):
+    """MCORE_FAST_OPTIM_STEP Triton grad-norm, clip scale and remainder-Adam replay bit-exactly."""
+    pytest.importorskip("triton")
+    te_opt = pytest.importorskip("transformer_engine.pytorch.optimizers")
+    from megatron.core.optimizer import fast_optim_step
+
+    monkeypatch.setenv("MCORE_FAST_OPTIM_STEP", "1")
+    seeded()
+    sizes = (4_194_321, 131_071, 4097, 1, 65_536)
+    params0 = [torch.randn(n, device="cuda").bfloat16() for n in sizes]
+    grads0 = [torch.randn(n, device="cuda").bfloat16() for n in sizes]
+
+    def run():
+        params = [torch.nn.Parameter(p.clone(), requires_grad=False) for p in params0]
+        grads = [g.clone() for g in grads0]
+        for p, g in zip(params, grads):
+            p.decoupled_grad = g
+        adam = te_opt.FusedAdam(
+            params,
+            lr=1e-3,
+            weight_decay=0.1,
+            master_weights=True,
+            use_decoupled_grad=True,
+            store_param_remainders=True,
+        )
+        out = []
+        with RacingStreams():
+            for _ in range(2):
+                norm = fast_optim_step.multi_tensor_l2norm(grads)
+                coeff = (1.0 / (norm + 1.0e-6)).clamp_max_(1.0)
+                if fuse_clip:
+                    assert fast_optim_step.fused_adam_step(adam, coeff)
+                else:
+                    assert fast_optim_step.multi_tensor_scale_(grads, coeff)
+                    assert fast_optim_step.fused_adam_step(adam, None)
+                out.append(norm.clone())
+        torch.cuda.synchronize()
+        out += [p.detach().clone() for p in params] + [g.clone() for g in grads]
+        for p in params:
+            out += [adam.state[p][k].clone() for k in ("exp_avg", "exp_avg_sq", "master_param")]
+        return out
+
+    ref = run()
+    for i in range(1, 4):
+        got = run()
+        for j, (a, b) in enumerate(zip(ref, got)):
+            assert bytes_equal(a, b), f"fast optimizer-step tensor {j} differs on replay {i}"
