@@ -848,6 +848,17 @@ class TransformerConfig(ModelParallelConfig):
     FP8 implementation. For narrow windows the FP8 path's per-call costs (Q/K/V/dO quantization and
     the GQA dK/dV reduction) dominate the band's work, so the high-precision kernel is faster."""
 
+    fp8_dot_product_attention_qkv_amax_from_producer: bool = False
+    """When set to True together with fp8_dot_product_attention, TEDotProductAttention passes the
+    Q/K/V amax computed by their producer to Transformer Engine (DotProductAttention's qkv_amax),
+    so that FP8 current-scaling attention quantizes Q, K and V separately with the scale derived
+    from it instead of concatenating them for one amax pass. Bitwise equal to the concatenated
+    quantization. The producer (e.g. a fused q/k-norm + RoPE kernel replacing
+    apply_fused_qkv_rotary_pos_emb) attaches the amax to the query tensor with
+    megatron.core.extensions.transformer_engine.set_fp8_qkv_amax when the layer's core attention
+    has qkv_amax_from_producer set; without an attached amax the layer quantizes as before.
+    Requires a Transformer Engine whose DotProductAttention.forward takes qkv_amax."""
+
     fp8_multi_head_attention: bool = False
     """When set to True, use the FP8 implementation of Multi Head Attention."""
 
@@ -2487,6 +2498,14 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "fp8_dot_product_attention_skip_window_layers requires fp8, "
                 "fp8_dot_product_attention=True and a sliding window (window_size)."
+            )
+
+        if self.fp8_dot_product_attention_qkv_amax_from_producer and not (
+            self.fp8 and self.fp8_dot_product_attention
+        ):
+            raise ValueError(
+                "fp8_dot_product_attention_qkv_amax_from_producer requires fp8 and "
+                "fp8_dot_product_attention=True."
             )
 
         if self.fp8:
