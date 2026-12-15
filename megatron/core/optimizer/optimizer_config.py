@@ -593,6 +593,32 @@ class OptimizerConfig:
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
 
+    flat_adam_deferred_in_graph: bool = False
+    """If true (requires use_flat_bucket_adam), the distributed optimizer's step is deferred into
+    the full-iteration CUDA graph: optimizer.step() only advances the step counters and writes the
+    step's hyperparameters (lr, betas, bias corrections, eps, weight decay) into a device table,
+    and the device work of the step (grad norm and clipping, the flat Adam update reading that
+    table with Transformer Engine multi_tensor_adam_flat_capturable, and the param sync) runs at
+    the start of the next training forward_backward -- captured as the prologue of the training
+    graph by FullCudaGraphWrapper, or eagerly before a graph exists. A pending update is applied
+    eagerly before evaluation, checkpointing, a grad buffer zero fill and at the end of training
+    (optimizer.flush_deferred_step()). The params after each step are bitwise identical to the
+    eager step. step() returns the device grad norm of the most recently applied update (the
+    previous step's). Requires one micro-batch per step and no grad buffer zero fill per step
+    (DDP skip_grad_zero_single_microbatch), full_iteration CUDA graphs for a gain, and no
+    grad_norm_skip_threshold, embedding_min_norm or overlap_param_gather_with_optimizer_step.
+    """
+
+    flat_adam_in_graph_first_needed_order: bool = False
+    """If true (requires flat_adam_deferred_in_graph and DDP overlap_param_gather), the deferred
+    flat Adam update runs bucket group by bucket group in the order the forward pass needs the
+    params (DistributedDataParallel.bucket_groups_in_forward_order), and each bucket group's param
+    all-gather is dispatched as soon as its Adam is enqueued, at the start of the training
+    forward_backward. The all-gathers of the first-needed bucket groups then run under the Adam of
+    the later ones instead of after the whole update, and the forward pre-hooks only wait on them.
+    Same kernels on the same data, so bitwise identical to flat_adam_deferred_in_graph alone.
+    """
+
     use_flat_bucket_adam: bool = False
     """If true, the distributed optimizer keeps the FP32 main params and the Adam moments of each
     bucket shard in flat buffers and updates each shard with one Transformer Engine
@@ -715,6 +741,28 @@ class OptimizerConfig:
             enabled = [name for name, value in unsupported.items() if value]
             if enabled:
                 raise ValueError(f"use_flat_bucket_adam does not support: {', '.join(enabled)}.")
+
+        if self.flat_adam_deferred_in_graph:
+            unsupported = {
+                "use_flat_bucket_adam=False": not self.use_flat_bucket_adam,
+                # A host decision on the grad norm of the step, which runs later on the device.
+                "grad_norm_skip_threshold": math.isfinite(self.grad_norm_skip_threshold),
+                "embedding_min_norm": self.embedding_min_norm is not None,
+                "overlap_param_gather_with_optimizer_step": (
+                    self.overlap_param_gather_with_optimizer_step
+                ),
+                "optimizer_cuda_graph": self.optimizer_cuda_graph,
+            }
+            enabled = [name for name, value in unsupported.items() if value]
+            if enabled:
+                raise ValueError(
+                    f"flat_adam_deferred_in_graph does not support: {', '.join(enabled)}."
+                )
+
+        if self.flat_adam_in_graph_first_needed_order and not self.flat_adam_deferred_in_graph:
+            raise ValueError(
+                "flat_adam_in_graph_first_needed_order requires flat_adam_deferred_in_graph."
+            )
 
         if self.muon_expert_tp_mode is not None and self.optimizer not in ('muon', 'dist_muon'):
             # Only the muon entry builds one base optimizer per weight family; every other

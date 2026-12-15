@@ -350,6 +350,10 @@ class _ParamAndGradBucketGroup:
         # Other metadata to keep track of collectives.
         self.param_gather_handle = None
         self.param_gather_dispatched = False
+        # True when the param all-gather of this iteration was dispatched ahead of the forward
+        # pass by the optimizer (OptimizerConfig.flat_adam_in_graph_first_needed_order), which then
+        # owns the all-gather schedule: finish_param_sync does not dispatch the next bucket group.
+        self.param_gather_dispatched_ahead = False
         self.grad_reduce_handle = None
         # Per-iteration flag: True once finish_grad_sync has run this step. Lets a successor
         # bucket group early-drain its predecessor without the end-of-step finalize loop
@@ -628,6 +632,10 @@ class _ParamAndGradBucketGroup:
         """
         assert self.ddp_config.overlap_param_gather
 
+        if getattr(self, 'param_gather_dispatched_ahead', False):
+            # The optimizer dispatched every bucket group's all-gather ahead of the forward pass.
+            skip_next_bucket_dispatch = True
+
         # If current bucket's param AG has not been dispatched, dispatch it now (e.g., first
         # AG bucket in first model chunk if ddp_config.align_param_gather is False).
         if not self.param_gather_dispatched:
@@ -845,6 +853,7 @@ class _ParamAndGradBucketGroup:
         because it has no predecessor draining.
         """
         self.param_gather_dispatched = False
+        self.param_gather_dispatched_ahead = False
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
@@ -1081,6 +1090,10 @@ class _ParamAndGradBuffer:
             use its "fake" high precision dtype to determine which params have same dtype with it.
             These indices are needed when loading a non-native-fp8 checkpoint in native-fp8 mode.
     """
+
+    # Callables run before every zero fill of the grad buffer (reset()), e.g. to apply an
+    # optimizer update that still has to read the grads (flat_adam_deferred_in_graph).
+    pre_reset_hooks: tuple = ()
 
     def __init__(
         self,
@@ -1844,6 +1857,8 @@ class _ParamAndGradBuffer:
         """
         Zero out the underlying grad_buffer.
         """
+        for hook in self.pre_reset_hooks:
+            hook()
         self.grad_data.zero_()
         for grad in self.extra_main_grads:
             grad.zero_()
