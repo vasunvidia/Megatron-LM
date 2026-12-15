@@ -868,6 +868,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Embedding row sums of squares and rescaling on flat FP32 optimizer shards.",
     ),
     KernelEntry(
+        name="fast_optim_step",
+        sources=("megatron/core/optimizer/fast_optim_step.py",),
+        tests=(
+            K + "test_optimizer_kernels.py",
+            "tests/unit_tests/optimizer/test_fast_optim_step.py",
+        ),
+        kind="triton",
+        notes="MCORE_FAST_OPTIM_STEP=1 Triton grad L2 norm, clip scale and Adam with bf16 param "
+        "remainders (clip optionally fused). Fixed per-chunk reduction order replaying TE's "
+        "multi_tensor_l2norm; replayed under contention here, and checked bitwise against TE in "
+        "test_fast_optim_step.py.",
+    ),
+    KernelEntry(
         name="tensor_metric_l2",
         sources=("megatron/training/tensor_metrics/definitions.py",),
         tests=(K + "test_optimizer_kernels.py",),
