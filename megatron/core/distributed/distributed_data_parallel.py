@@ -2,6 +2,7 @@
 
 import logging
 import math
+import os
 import weakref
 from contextlib import contextmanager
 from typing import Optional
@@ -23,6 +24,7 @@ except ImportError:
 
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
+from .grad_scale_fold import fold_bucket_scaling, grad_scale_fold_enabled, hook_grad_scale
 from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
 
 logger = logging.getLogger(__name__)
@@ -471,6 +473,33 @@ class DistributedDataParallel(_BaseDataParallel):
                 for i in range(1, len(bucket_groups)):
                     bucket_groups[i].previous_grad_reduce_bucket_group = bucket_groups[i - 1]
 
+        # MCORE_DDP_SCALE_FOLD=1: gradient producers apply each bucket's power-of-two scaling
+        # factor when they write main_grad (grad_scale_fold.py); start_grad_sync then skips it.
+        self.grad_scaling_folded = False
+        if grad_scale_fold_enabled():
+            num_folded = fold_bucket_scaling(
+                self.bucket_groups + self.expert_parallel_bucket_groups
+            )
+            self.grad_scaling_folded = num_folded > 0
+            if self.grad_scaling_folded and (
+                self.ddp_config.wgrad_stream
+                or getattr(self.config, 'defer_output_layer_wgrad', False)
+                or getattr(self.config, 'defer_embedding_wgrad_compute', False)
+                or self.ddp_config.delay_wgrad_compute
+            ):
+                # These weight-gradient producers do not apply the folded factor.
+                raise RuntimeError(
+                    "MCORE_DDP_SCALE_FOLD=1 is not supported with wgrad_stream, "
+                    "defer_output_layer_wgrad, defer_embedding_wgrad_compute or "
+                    "delay_wgrad_compute."
+                )
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"MCORE_DDP_SCALE_FOLD=1: {num_folded} buckets apply their gradient scaling "
+                "factor in the gradient producers",
+            )
+
         # Create map from param to bucket group, used in pre_hook.
         for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
             for bucket_group in bucket_groups:
@@ -669,14 +698,20 @@ class DistributedDataParallel(_BaseDataParallel):
                         "i.e. with more than one micro-batch in this iteration, while the grad "
                         "buffer is not zero-filled and fused weight gradients overwrite main_grad."
                     )
+                grad_scale = hook_grad_scale(param) if self.grad_scaling_folded else None
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
                     if self._overwrite_main_grad and param not in self._main_grad_written:
                         # The grad buffer was not zero-filled: the first write overwrites.
-                        param.main_grad.copy_(param.grad.data)
-                    else:
+                        if grad_scale is None:
+                            param.main_grad.copy_(param.grad.data)
+                        else:
+                            torch.mul(param.grad.data, grad_scale, out=param.main_grad)
+                    elif grad_scale is None:
                         param.main_grad.add_(param.grad.data)
+                    else:
+                        param.main_grad.add_(param.grad.data, alpha=grad_scale)
                 if self._overwrite_main_grad and (
                     param.grad is not None or param.grad_added_to_main_grad
                 ):
@@ -880,7 +915,11 @@ class DistributedDataParallel(_BaseDataParallel):
         and the buffers were zero-filled since engaging, so their padding is zero.
         """
         self._main_grad_written.clear()
-        enabled = self.ddp_config.skip_grad_zero_single_microbatch
+        # MCORE_DDP_OVERWRITE_MAIN_GRAD=1 is the environment switch of the same feature.
+        enabled = (
+            self.ddp_config.skip_grad_zero_single_microbatch
+            or os.getenv("MCORE_DDP_OVERWRITE_MAIN_GRAD", "0") == "1"
+        )
         was_engaged = self._overwrite_main_grad
         if not enabled and not was_engaged:
             return False

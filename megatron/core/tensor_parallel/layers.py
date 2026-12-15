@@ -339,6 +339,7 @@ class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         """Add the weight gradient into main_grad."""
+        from megatron.core.distributed.grad_scale_fold import accumulate_scaled
         from megatron.core.fusions.fused_embedding_wgrad import (
             accumulate_embedding_wgrad,
             can_accumulate_embedding_wgrad,
@@ -348,14 +349,16 @@ class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
         weight = ctx.weight
         main_grad = weight.main_grad
         _zero_main_grad_before_first_write(weight)
-        if can_accumulate_embedding_wgrad(ids, grad_output, main_grad):
-            accumulate_embedding_wgrad(ids, grad_output, main_grad)
-        else:
-            main_grad.add_(
-                torch.ops.aten.embedding_dense_backward(
-                    grad_output, ids, weight.shape[0], -1, False
+
+        def accumulate(grad):
+            if can_accumulate_embedding_wgrad(ids, grad, main_grad):
+                accumulate_embedding_wgrad(ids, grad, main_grad)
+            else:
+                main_grad.add_(
+                    torch.ops.aten.embedding_dense_backward(grad, ids, weight.shape[0], -1, False)
                 )
-            )
+
+        accumulate_scaled(weight, accumulate, grad_output)
         weight.grad_added_to_main_grad = True
         return None, None
 
@@ -902,19 +905,23 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                     weight.main_grad = weight.get_main_grad()
                     _wgrad_gemm(weight.main_grad, grad_output, total_input)
                 else:
+                    from megatron.core.distributed.grad_scale_fold import accumulate_scaled
+
                     _zero_main_grad_before_first_write(weight)
                     if weight.main_grad.dtype == torch.float32:
-                        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
-                            total_input, grad_output, weight.main_grad
-                        )
+                        wgrad_gemm_accum = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32
                     elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
-                        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16(
-                            total_input, grad_output, weight.main_grad
-                        )
+                        wgrad_gemm_accum = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16
                     else:
                         raise RuntimeError(
                             "Unsupported gradient type for gradient accumulation fusion"
                         )
+                    accumulate_scaled(
+                        weight,
+                        lambda x, dy: wgrad_gemm_accum(x, dy, weight.main_grad),
+                        total_input,
+                        grad_output,
+                    )
 
             if hasattr(weight, "grad_added_to_main_grad"):
                 weight.grad_added_to_main_grad = True
