@@ -124,6 +124,11 @@ class _ParamAndGradBucket:
             separate higher-precision main_grad tensor for local gradient accumulation.
     """
 
+    # Callables hook(bucket) run once this bucket's grad reduce has finished (the current stream
+    # is ordered after it), e.g. to start work on the reduced grads
+    # (OptimizerConfig.bucket_grad_norm).
+    post_grad_reduce_hooks: tuple = ()
+
     def __init__(
         self,
         params: List[torch.nn.Parameter],
@@ -858,6 +863,7 @@ class _ParamAndGradBucketGroup:
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
             self._copy_back_extra_main_grads()
+            self._run_post_grad_reduce_hooks()
             return
         if self.grad_reduce_finished:
             return
@@ -872,6 +878,7 @@ class _ParamAndGradBucketGroup:
             torch.cuda.current_stream().wait_stream(self.communication_stream)
             self._copy_back_extra_main_grads()
             self.grad_reduce_finished = True
+            self._run_post_grad_reduce_hooks()
             return
         assert self.grad_reduce_handle is not None, (
             f"Communication call has not been issued for this bucket "
@@ -882,6 +889,12 @@ class _ParamAndGradBucketGroup:
         self.grad_reduce_handle = None
         self._copy_back_extra_main_grads()
         self.grad_reduce_finished = True
+        self._run_post_grad_reduce_hooks()
+
+    def _run_post_grad_reduce_hooks(self):
+        for bucket in self.buckets:
+            for hook in bucket.post_grad_reduce_hooks:
+                hook(bucket)
 
     def free_overlap_buffers(self):
         """Free GPU buffers used by overlap param gather.
@@ -1094,6 +1107,8 @@ class _ParamAndGradBuffer:
     # Callables run before every zero fill of the grad buffer (reset()), e.g. to apply an
     # optimizer update that still has to read the grads (flat_adam_deferred_in_graph).
     pre_reset_hooks: tuple = ()
+    # Callables run before every scaling of the grad buffer (scale_gradients()).
+    pre_scale_hooks: tuple = ()
 
     def __init__(
         self,
@@ -1694,6 +1709,8 @@ class _ParamAndGradBuffer:
 
     def scale_gradients(self, scaling_factor: torch.Tensor) -> None:
         """Scale the gradient data by `scaling_factor`."""
+        for hook in getattr(self, 'pre_scale_hooks', ()):  # duck-typed buffers have none
+            hook()
         buffer_scale = scaling_factor
         if buffer_scale.is_cuda and buffer_scale.ndim == 0:
             # A scalar tensor does not promote the buffer's dtype. Keep the factor's
