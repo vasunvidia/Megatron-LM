@@ -2801,6 +2801,10 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                     f"Currently set to: {os.getenv('NVTE_ALLOW_NONDETERMINISTIC_ALGO', 'not set')}."
                 )
 
+        # Opt-in CuTe DSL FP8 attention backward (read by Transformer Engine at call time).
+        if config.fp8_dot_product_attention_cutedsl_bwd:
+            os.environ["NVTE_CUTEDSL_FUSED_ATTN_BWD"] = "1"
+
         # Sliding-window layers may run core attention outside the FP8 autocast
         # (fp8_dot_product_attention_skip_window_layers); see _forward.
         self.fp8_dpa_skipped = False

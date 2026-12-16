@@ -876,6 +876,14 @@ class TransformerConfig(ModelParallelConfig):
     fp8_dot_product_attention: bool = False
     """When set to True, use the FP8 implementation of Dot Product Attention."""
 
+    fp8_dot_product_attention_cutedsl_bwd: bool = False
+    """When set to True together with fp8_dot_product_attention, the FP8 attention backward of the
+    layers that run FP8 dot product attention uses Transformer Engine's opt-in CuTe DSL kernel
+    (NVTE_CUTEDSL_FUSED_ATTN_BWD=1; cudnn-frontend's sdpa_bwd_fp8_gqa_d64) wherever it implements
+    the call (head_dim 64, GQA, causal, optional window / sink); other calls keep cuDNN's backward.
+    Not bitwise equal to cuDNN's backward. Needs a Transformer Engine that has the switch; a
+    Transformer Engine without it ignores the setting."""
+
     fp8_dot_product_attention_skip_window_layers: bool = False
     """When set to True together with fp8_dot_product_attention, the sliding-window attention
     layers (see window_size and window_attn_skip_freq) run their core attention outside the FP8
@@ -2663,6 +2671,14 @@ class TransformerConfig(ModelParallelConfig):
                 "gdn_gated_output_norm_fusion is only supported with "
                 "experimental_attention_variant='gdn' "
                 "or deprecated alias experimental_attention_variant='gated_delta_net'."
+            )
+
+        if self.fp8_dot_product_attention_cutedsl_bwd and not (
+            (self.fp8 or self.fp4) and self.fp8_dot_product_attention
+        ):
+            raise ValueError(
+                "fp8_dot_product_attention_cutedsl_bwd requires fp8 or fp4 and "
+                "fp8_dot_product_attention=True."
             )
 
         if self.fp8_dot_product_attention_skip_window_layers and not (
