@@ -244,6 +244,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_apply_probs_on_input": False,
     "moe_aux_loss_coeff": 0.0,
     "moe_deepep_num_sms": None,
+    "moe_early_overflow_check": False,
     "moe_enable_deepep": False,
     "moe_expert_capacity_factor": None,
     "moe_ep_invariant_combine": False,

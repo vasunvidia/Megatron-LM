@@ -1,7 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import weakref
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import torch
@@ -1142,6 +1144,197 @@ def check_paged_stash_host_spill():
     return stash_manager.host_spill.ne(0)
 
 
+def _local_overflow_flags(moe_layers):
+    """This rank's [stash overflow, over budget, host spill] as an int32 tensor of 3."""
+    stash_overflow = check_paged_stash_overflow().view(-1)[0]
+    host_spill = check_paged_stash_host_spill().view(-1)[0]
+    overbudget = torch.zeros(1, dtype=torch.bool, device=stash_overflow.device).view(-1)[0]
+    for mlp in moe_layers:
+        ob = mlp.token_dispatcher.check_over_budget()
+        if ob is not None:
+            overbudget |= ob.view(-1)[0]
+
+    return torch.stack(
+        [stash_overflow.to(torch.int32), overbudget.to(torch.int32), host_spill.to(torch.int32)],
+        dim=0,
+    )
+
+
+_EARLY_OVERFLOW_CHECKS = weakref.WeakKeyDictionary()
+
+
+def attach_moe_early_overflow_check(model_with_decoder):
+    """The model's ``moe_early_overflow_check`` state (decoder hook), created on first call.
+
+    Called when the model is built, so that every training forward -- including a full-iteration
+    graph captured before any PagedStashRunner exists -- carries the flag work."""
+    decoder = model_with_decoder.decoder
+    early = _EARLY_OVERFLOW_CHECKS.get(decoder)
+    if early is None:
+        early = _EarlyOverflowCheck(model_with_decoder)
+        _EARLY_OVERFLOW_CHECKS[decoder] = early
+    return early
+
+
+class _EarlyOverflowCheck:
+    """``TransformerConfig.moe_early_overflow_check``: the step's overflow flags after its forward.
+
+    The flags :meth:`PagedStashRunner.check_moe_overflow` all-reduces (paged-stash overflow,
+    dispatcher over budget, host spill) are final once the step's last forward has run: the stash
+    copy and the dispatch that set them run in the forward; the backward only reads them. A forward
+    hook on the decoder computes and all-reduces them on a side stream after every training step's
+    last decoder forward, copies them next to the step's generation number into a static buffer
+    and records an external CUDA event. Whoever captures the full-iteration CUDA graph (the
+    training loop, or a warm-up that drives FullCudaGraphWrapper directly), that work, the
+    all-reduce and the event record are captured with it; a gradient hook on the decoder output
+    joins the side stream back in the backward. The host then waits for that event only, on its
+    own stream, instead of for the whole step, and can enqueue the next step while the backward
+    still runs.
+
+    Stale flags are never used: before each training call the runner writes a new generation
+    number into a device scalar, which the flag work copies next to the flags. Flags carrying
+    another number (an older step, or a step whose graph has no flag work) are rejected and the
+    original check runs. Any overflow or over-budget flag also sends the caller to the original
+    check (after a device synchronize), so the retry path is unchanged.
+    """
+
+    def __init__(self, model_with_decoder):
+        self.enabled = False
+        self.disabled_reason = None
+        self.training_call = False
+        self.in_call = False
+        self.expected_forwards = 1
+        self.forwards_seen = 0
+        self.gen_host = 0
+        self.stats = {'early': 0, 'overflow_fallback': 0, 'gen_mismatch': 0}
+        self._logged = set()
+        self.moe_layers = []
+        for layer in model_with_decoder.decoder.layers:
+            mlp = getattr(layer, 'mlp', None)
+            if hasattr(getattr(mlp, 'token_dispatcher', None), 'check_over_budget'):
+                self.moe_layers.append(mlp)
+        if getattr(model_with_decoder, 'mtp_process', False):
+            self.disabled_reason = 'multi-token prediction layers run after the decoder'
+            return
+        try:
+            self.event = torch.cuda.Event(external=True)
+        except TypeError:
+            self.disabled_reason = 'torch.cuda.Event has no external flag'
+            return
+        self.flags_stream = torch.cuda.Stream()
+        self.read_stream = torch.cuda.Stream()
+        # [stash overflow ranks, over-budget ranks, host-spill ranks, generation]
+        self.flags_static = torch.zeros(4, dtype=torch.int64, device='cuda')
+        self.gen_dev = torch.zeros(1, dtype=torch.int64, device='cuda')
+        self.flags_pending_join = False
+        self._hook = model_with_decoder.decoder.register_forward_hook(self._on_decoder_forward)
+        self.enabled = True
+
+    def _log_once(self, key, message):
+        if key not in self._logged:
+            self._logged.add(key)
+            log_single_rank(logger, logging.INFO, f"moe_early_overflow_check: {message}")
+
+    def _join(self):
+        """The compute stream waits for the flag work (a capture must join every forked stream)."""
+        if self.flags_pending_join:
+            self.flags_pending_join = False
+            torch.cuda.current_stream().wait_stream(self.flags_stream)
+
+    def wrap_schedule(self, forward_backward_func):
+        """Safety net: join the flags stream at the end of the schedule, if no backward did."""
+
+        def _schedule_then_join_flags(*args, **kwargs):
+            result = forward_backward_func(*args, **kwargs)
+            self._join()
+            return result
+
+        return _schedule_then_join_flags
+
+    def begin_call(self, training, num_microbatches):
+        """Host side, before one forward_backward call (eager, capture or replay)."""
+        self.in_call = True
+        self.training_call = bool(training) and self.enabled
+        self.forwards_seen = 0
+        if self.training_call:
+            self.expected_forwards = num_microbatches
+            self.gen_host += 1
+            # Stream-ordered before the call's device work; the flag work copies it.
+            self.gen_dev.fill_(self.gen_host)
+
+    def end_call(self):
+        """Host side, after the call."""
+        self.in_call = False
+
+    def _expected_forwards(self):
+        if self.in_call:
+            return self.expected_forwards
+        try:  # a forward_backward driven without the runner (e.g. a warm-up)
+            from megatron.core.num_microbatches_calculator import get_num_microbatches
+
+            return get_num_microbatches()
+        except Exception:  # noqa: BLE001
+            return 1
+
+    def _on_decoder_forward(self, module, args, output):
+        if not (module.training and torch.is_grad_enabled()):
+            return  # evaluation
+        if self.in_call and not self.training_call:
+            return
+        self.forwards_seen += 1
+        if self.forwards_seen < self._expected_forwards():
+            return  # not the step's last forward: flags may still change
+        self.forwards_seen = 0
+        compute_stream = torch.cuda.current_stream()
+        self.flags_stream.wait_stream(compute_stream)
+        stash_manager = PagedStashManager.get_instance()
+        if getattr(stash_manager, '_pack_stream_status', 'idle') == 'stashing':
+            # The last layer's stash copy (it sets the overflow / host-spill flags) can still be
+            # running on the pack stream; the forward joins it only in the backward.
+            self.flags_stream.wait_stream(stash_manager.pack_stream)
+        with torch.cuda.stream(self.flags_stream):
+            flags = _local_overflow_flags(self.moe_layers)
+            torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.SUM)
+            self.flags_static[:3].copy_(flags)
+            self.flags_static[3:].copy_(self.gen_dev)
+            self.event.record(self.flags_stream)
+        self.flags_pending_join = True
+        out = output[0] if isinstance(output, (tuple, list)) else output
+        if isinstance(out, torch.Tensor) and out.requires_grad:
+            out.register_hook(self._join_in_backward)
+        else:
+            self._join()
+
+    def _join_in_backward(self, grad):
+        self._join()
+        return grad
+
+    def read(self):
+        """(stash_overflow_ranks, overbudget_ranks, host_spill_ranks) of this step, or None."""
+        if not self.training_call:
+            return None
+        self.read_stream.wait_event(self.event)
+        with torch.cuda.stream(self.read_stream):
+            values = self.flags_static.to('cpu').tolist()
+        if values[3] != self.gen_host:
+            self.stats['gen_mismatch'] += 1
+            self._log_once(
+                'gen_mismatch',
+                f"flags of generation {values[3]} read for step generation {self.gen_host} "
+                "(not produced by this step); original check used",
+            )
+            return None
+        self.stats['early'] += 1
+        self._log_once('early', 'overflow flags read after the forward')
+        if self.gen_host <= 3 or self.gen_host % 50 == 0:
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"moe_early_overflow_check: step {self.gen_host}: {self.stats}",
+            )
+        return int(values[0]), int(values[1]), int(values[2])
+
+
 class PagedStashRunner:
     """Runner for paged stash"""
 
@@ -1194,6 +1387,40 @@ class PagedStashRunner:
                     self.moe_layers.append(module)
                     _track_cfg(getattr(module, 'config', None))
 
+        # moe_early_overflow_check: the overflow flags are all-reduced inside the step, right
+        # after its last decoder forward, and read by the host from there (see _EarlyOverflowCheck).
+        self._early_check = None
+        if getattr(config, 'moe_early_overflow_check', False):
+            if len(self.model) != 1:
+                early = SimpleNamespace(
+                    enabled=False, disabled_reason='more than one model chunk (virtual pipeline)'
+                )
+            else:
+                # Normally attached when the model was built (GPTModel), so that a training graph
+                # captured before this runner exists (e.g. by a warm-up) carries the flag work.
+                # Attaching here is safe too: graphs captured earlier lack the flag work, so their
+                # flags never match a generation and the original check runs.
+                early = attach_moe_early_overflow_check(
+                    get_attr_wrapped_model(
+                        self.model[0], "decoder", allow_none=False, return_model_obj=True
+                    )
+                )
+            if early.enabled:
+                self._early_check = early
+                if isinstance(forward_backward_func, FullCudaGraphWrapper):
+                    forward_backward_func.forward_backward_func = early.wrap_schedule(
+                        forward_backward_func.forward_backward_func
+                    )
+                else:
+                    self.forward_backward_func = early.wrap_schedule(forward_backward_func)
+            else:
+                log_single_rank(
+                    logger,
+                    logging.WARNING,
+                    f"moe_early_overflow_check disabled ({early.disabled_reason}); the overflow "
+                    "check stays at the end of the step.",
+                )
+
     def _set_moe_paged_stash_all(self, value: bool) -> None:
         """Set moe_paged_stash on every tracked training, model, and MoE config."""
         for c in self._configs_to_sync_moe_paged_stash:
@@ -1240,24 +1467,31 @@ class PagedStashRunner:
                     data_list.append(None)
         return data_iterator_saved, data_list
 
-    def check_moe_overflow(self):
-        """(stash_overflow_rank_sum, overbudget_rank_sum, host_spill_rank_sum); one all_reduce."""
-        stash_overflow = check_paged_stash_overflow().view(-1)[0]
-        host_spill = check_paged_stash_host_spill().view(-1)[0]
-        overbudget = torch.zeros(1, dtype=torch.bool, device=stash_overflow.device).view(-1)[0]
-        for mlp in self.moe_layers:
-            ob = mlp.token_dispatcher.check_over_budget()
-            if ob is not None:
-                overbudget |= ob.view(-1)[0]
+    def _local_overflow_flags(self):
+        """This rank's [stash overflow, over budget, host spill] as an int32 tensor of 3."""
+        return _local_overflow_flags(self.moe_layers)
 
-        flags = torch.stack(
-            [
-                stash_overflow.to(torch.int32),
-                overbudget.to(torch.int32),
-                host_spill.to(torch.int32),
-            ],
-            dim=0,
-        )
+    def check_moe_overflow(self):
+        """(stash_overflow_rank_sum, overbudget_rank_sum, host_spill_rank_sum); one all_reduce.
+
+        With moe_early_overflow_check, a training step's sums come from the all-reduce inside the
+        step (after its last forward), and the host waits for that point only. Flags that are not
+        this step's, and any overflow or over-budget flag, take the original path below; on an
+        overflow it runs after a device synchronize, on the same device state, so the failure
+        handling (second all-reduce, logging, retry) is unchanged.
+        """
+        early = getattr(self, '_early_check', None)
+        if early is not None:
+            early_flags = early.read()
+            if early_flags is not None:
+                if early_flags[0] == 0 and early_flags[1] == 0:
+                    self._required_recv_capacity = None
+                    self._required_capacity_factor = None
+                    return early_flags
+                early.stats['overflow_fallback'] += 1
+                torch.cuda.synchronize()
+
+        flags = self._local_overflow_flags()
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.SUM)
         stash_overflow_ranks, overbudget_ranks, host_spill_ranks = (
             flags[0].item(),
@@ -1422,7 +1656,14 @@ class PagedStashRunner:
             )
 
             kwargs['data_iterator'] = data_list
-            result = self.forward_backward_func(*args, **kwargs)
+            early = getattr(self, '_early_check', None)
+            if early is not None:
+                early.begin_call(training, num_microbatches)
+            try:
+                result = self.forward_backward_func(*args, **kwargs)
+            finally:
+                if early is not None:
+                    early.end_call()
 
             stash_overflow_ranks, overbudget_ranks, host_spill_ranks = self.check_moe_overflow()
             if stash_overflow_ranks == 0 and overbudget_ranks == 0:
