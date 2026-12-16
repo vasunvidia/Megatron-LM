@@ -64,6 +64,11 @@ from ..dist_checkpointing.mapping import (
     get_checkpoint_parameter_id,
 )
 from ..dist_checkpointing.utils import extract_sharded_tensors_and_factories
+from ..distributed.owner_mxfp8_param_gather import (
+    BF16_SHADOW_ATTR,
+    OwnerQuantizeRunner,
+    is_owner_mxfp8_param,
+)
 from ..distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
     group_params_for_buffers,
@@ -240,6 +245,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
     # Set by _init_flat_bucket_adam (OptimizerConfig.use_flat_bucket_adam).
     _use_flat_bucket_adam = False
+    # Owner-side MXFP8 buffer states of this optimizer's buffers (owner_mxfp8_param_gather).
+    _owner_mx_states = ()
 
     # enumerates fully reshardable optimizer formats (as opposed to formats
     # which depend on the internal optimizer buffers structure)
@@ -573,7 +580,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if model_param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
 
                     # Generate sharded model param.
-                    if cls._quantized_param_lacks_flat_view(model_param, config.fp8_recipe):
+                    if is_owner_mxfp8_param(model_param):
+                        # owner_mxfp8_param_gather: the BF16 values live in param_data.
+                        shard_model_param = getattr(model_param, BF16_SHADOW_ATTR).view(-1)[
+                            param_range.start : param_range.end
+                        ]
+                        tensor_parallel.copy_tensor_model_parallel_attributes(
+                            shard_model_param, model_param
+                        )
+                        tensor_parallel.copy_gtp_attributes(shard_model_param, model_param)
+                        copy_optimizer_param_metadata(shard_model_param, model_param)
+                        shard_model_param.gtp_pad_zeros = tensor_parallel.gtp_local_pad_zero_count(
+                            model_param, param_range.start, param_range.end
+                        )
+                    elif cls._quantized_param_lacks_flat_view(model_param, config.fp8_recipe):
                         # MXFP8Tensor, BlockwiseQTensor, grouped quantized tensors, and NVFP4Tensor
                         # don't support view(-1): it would dequantize the whole tensor.
                         shard_model_param = None
@@ -597,7 +617,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # precision at the beginning of training (this problem will not occur if the
                         # training is long enough or if the main params are loaded from a
                         # checkpoint).
-                        if is_nvfp4tensor(model_param) or cls._is_distopt_quantized_param(
+                        if is_owner_mxfp8_param(model_param):
+                            shard_main_param = shard_model_param.clone().float()
+                        elif is_nvfp4tensor(model_param) or cls._is_distopt_quantized_param(
                             model_param
                         ):
                             if hasattr(model_param, 'get_high_precision_init_val'):
@@ -726,6 +748,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 param_end_index,
                 data_parallel_world_size,
                 ddp_config.pad_buckets_for_high_nccl_busbw,
+                owner_mxfp8=getattr(ddp_config, 'owner_mxfp8_param_gather', False),
             )
             bucket_indices.append((bucket_start_index, bucket_end_index))
             return bucket_end_index, bucket_id + 1
@@ -926,6 +949,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.per_model_bucket_groups = {}
         for model_idx, buffers in self.per_model_buffers.items():
             self.per_model_bucket_groups[model_idx] = partition_buckets(buffers)
+
+        self._owner_mx_states = [
+            buffer.owner_mx_state
+            for buffer in self.buffers
+            if getattr(buffer, "owner_mx_state", None) is not None
+        ]
+        self._owner_mx_runner = OwnerQuantizeRunner(
+            self._owner_mx_states,
+            use_cuda_graph=getattr(self.ddp_config, "owner_mxfp8_quantize_cuda_graph", False),
+        )
 
         self.gbuf_ranges = []
         self.per_bucket_numel = []
@@ -1150,12 +1183,149 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
         self._flat_adam_hparams_noop = noop.to(device)
         self._flat_adam_hparams = self._flat_adam_hparams_noop.clone()
+        # owner_mxfp8_param_gather: the owner quantize runs inside the deferred step.
+        self._owner_mx_deferred = None
+        if self._owner_mx_states:
+            self._init_owner_mx_deferred()
         # A pending update must read the grads before any zero fill of the grad buffers.
         for buffer in self.buffers:
             if deferred_step.on_grad_buffer_reset not in buffer.pre_reset_hooks:
                 buffer.pre_reset_hooks = tuple(buffer.pre_reset_hooks) + (
                     deferred_step.on_grad_buffer_reset,
                 )
+
+    def _reject_owner_mx_checkpoint(self, what: str) -> None:
+        """owner_mxfp8_param_gather has no checkpoint save/load support (the converted params are
+        MXFP8 tensors whose BF16 values live in the grad buffer only until the owner quantize)."""
+        if self._owner_mx_states:
+            raise NotImplementedError(
+                f"DistributedOptimizer.{what}: checkpoint save/load is not supported with "
+                "DistributedDataParallelConfig.owner_mxfp8_param_gather."
+            )
+
+    def _init_owner_mx_deferred(self):
+        """Owner MXFP8 quantize inside the deferred flat Adam step (owner_mxfp8_param_gather with
+        flat_adam_deferred_in_graph).
+
+        The deferred step (eager, or captured as the prologue of the training CUDA graph) runs:
+        the flat Adam update of this rank's elements of the straddling 32-row bands of every owner
+        MXFP8 param (the "head", sub-range launches of the same kernel), the band exchange (one
+        all_reduce per buffer on the buffer's data-parallel group, the group of its param
+        all-gathers), then the rest of the update bucket group by bucket group (in first-needed
+        order with flat_adam_in_graph_first_needed_order), each group followed by the owner
+        quantize of its buckets and, when the step is the prologue of a training forward_backward,
+        the group's param all-gather. The flat Adam kernel is elementwise, so the split update is
+        bitwise equal to one launch per shard; the quantize uses the kernels of owner_quantize.
+        owner_mxfp8_quantize_cuda_graph is not used: the step is captured in the training graph.
+
+        A training replay without a pending update (after a flush) runs the update with the no-op
+        table, which changes nothing; but in owner buffers the flushed update has overwritten the
+        consumed grad shard with the BF16 params (param_data aliases grad_data), so the grad norm
+        that replay reports is not the flushed step's grad norm (without owner MXFP8 params it is).
+        """
+        from ..distributed.owner_mxfp8_param_gather import OwnerQuantizeDeferred
+
+        own_buffers = {id(buffer) for buffer in self.buffers}
+        for state in self._owner_mx_states:
+            if id(state.buffer) not in own_buffers:
+                raise NotImplementedError(
+                    "owner_mxfp8_param_gather with flat_adam_deferred_in_graph: an owner MXFP8 "
+                    "buffer is not stepped by this optimizer."
+                )
+            buckets = {id(bucket) for bucket in state.buffer.buckets}
+            for model_chunk in self.model_chunks:
+                for bucket_group in model_chunk.bucket_groups + getattr(
+                    model_chunk, "expert_parallel_bucket_groups", []
+                ):
+                    if not any(id(bucket) in buckets for bucket in bucket_group.buckets):
+                        continue
+                    group = getattr(
+                        bucket_group, "intra_distributed_optimizer_instance_group", None
+                    )
+                    if group is not state.group:
+                        # The in-graph band exchange must share the param all-gathers'
+                        # communicator (ordered on its stream, never concurrent with them).
+                        raise NotImplementedError(
+                            "owner_mxfp8_param_gather with flat_adam_deferred_in_graph: the param "
+                            "all-gather group of a bucket group differs from its buffer's "
+                            "data-parallel group (band exchange group)."
+                        )
+        quantize = OwnerQuantizeDeferred(self._owner_mx_states)
+
+        # Head ranges (shard-relative) per flat bucket: this rank's band-source elements.
+        head_ranges: Dict[int, List[Tuple[int, int]]] = {}
+        for view in quantize.band_sources():
+            ptr, size = view.data_ptr(), view.element_size()
+            for index, flat_bucket in enumerate(self._flat_adam_buckets):
+                param = flat_bucket.param
+                base = param.data_ptr()
+                if base <= ptr < base + param.numel() * param.element_size():
+                    assert view.is_contiguous() and size == param.element_size()
+                    start = (ptr - base) // size
+                    assert (ptr - base) % size == 0 and start + view.numel() <= param.numel()
+                    head_ranges.setdefault(index, []).append((start, start + view.numel()))
+                    break
+            else:
+                raise RuntimeError(
+                    "owner_mxfp8_param_gather with flat_adam_deferred_in_graph: a band source is "
+                    "not inside one of this rank's flat Adam bucket shards."
+                )
+
+        def launches(flat_bucket, ranges):
+            tensors = (
+                flat_bucket.grad,
+                flat_bucket.param,
+                flat_bucket.main_param,
+                flat_bucket.exp_avg,
+                flat_bucket.exp_avg_sq,
+            )
+            segments = flat_bucket.segments.cpu().tolist()
+            out = []
+            for lo, hi in ranges:
+                clipped = [
+                    (max(seg_start, lo) - lo, min(seg_end, hi) - lo, group)
+                    for seg_start, seg_end, group in segments
+                    if seg_start < hi and seg_end > lo
+                ]
+                if clipped:
+                    out.append(
+                        (
+                            tuple(t[lo:hi] for t in tensors),
+                            torch.tensor(
+                                clipped, dtype=torch.int64, device=flat_bucket.grad.device
+                            ),
+                        )
+                    )
+            return out
+
+        head_launches = []
+        # id(flat bucket) -> launches of the rest of its shard (absent: one launch per shard).
+        rest_launches: Dict[int, list] = {}
+        for index, ranges in head_ranges.items():
+            flat_bucket = self._flat_adam_buckets[index]
+            merged: List[List[int]] = []
+            for lo, hi in sorted(ranges):
+                if merged and lo <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], hi)
+                else:
+                    merged.append([lo, hi])
+            head_launches += launches(flat_bucket, merged)
+            rest, cursor = [], 0
+            for lo, hi in merged + [[flat_bucket.grad.numel()] * 2]:
+                if lo > cursor:
+                    rest.append((cursor, lo))
+                cursor = hi
+            rest_launches[id(flat_bucket)] = launches(flat_bucket, rest)
+        self._owner_mx_deferred = (quantize, head_launches, rest_launches)
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"owner_mxfp8_param_gather with flat_adam_deferred_in_graph: owner quantize inside the "
+            f"deferred step; {len(quantize.buckets)} owner buckets, band exchange of "
+            f"{sum(st.exchange.numel() for st in self._owner_mx_states if st.exchange is not None)}"
+            f" BF16 elements after {len(head_launches)} head launches (rank "
+            f"{self._owner_mx_states[0].dp_rank}); owner_mxfp8_quantize_cuda_graph unused",
+        )
 
     @torch.no_grad()
     def _snapshot_flat_adam_hparams(self):
@@ -1281,17 +1451,36 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             )
         grad_scale, self._flat_adam_grad_scale = self._flat_adam_grad_scale, None
 
-        def adam(flat_bucket):
+        def launch(tensors, segments):
             multi_tensor_adam_flat_capturable(
-                flat_bucket.grad,
-                flat_bucket.param,
-                flat_bucket.main_param,
-                flat_bucket.exp_avg,
-                flat_bucket.exp_avg_sq,
+                *tensors, segments, grad_scale, self._flat_adam_hparams, self.optimizer.adam_w_mode
+            )
+
+        # owner_mxfp8_param_gather (see _init_owner_mx_deferred): band-source elements first,
+        # then the band exchange; each bucket group's owner quantize after its update.
+        owner_mx = self._owner_mx_deferred
+        rest_launches = {}
+        if owner_mx is not None:
+            quantize, head_launches, rest_launches = owner_mx
+            for tensors, segments in head_launches:
+                launch(tensors, segments)
+            quantize.start_exchange()
+
+        def adam(flat_bucket):
+            rest = rest_launches.get(id(flat_bucket))
+            if rest is not None:
+                for tensors, segments in rest:
+                    launch(tensors, segments)
+                return
+            launch(
+                (
+                    flat_bucket.grad,
+                    flat_bucket.param,
+                    flat_bucket.main_param,
+                    flat_bucket.exp_avg,
+                    flat_bucket.exp_avg_sq,
+                ),
                 flat_bucket.segments,
-                grad_scale,
-                self._flat_adam_hparams,
-                self.optimizer.adam_w_mode,
             )
 
         if self.config.flat_adam_in_graph_first_needed_order:
@@ -1300,6 +1489,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for bucket_group, flat_buckets in schedule:
                 for flat_bucket in flat_buckets:
                     adam(flat_bucket)
+                if owner_mx is not None:
+                    # Writes the MXFP8 planes and scales of this group's buckets, which its
+                    # all-gather (below; the NCCL stream waits for this stream) sends.
+                    buckets = (
+                        bucket_group.buckets
+                        if bucket_group is not None
+                        else [flat_bucket.bucket for flat_bucket in flat_buckets]
+                    )
+                    quantize.finish_buckets(
+                        [bucket.owner_mx for bucket in buckets if bucket.owner_mx is not None]
+                    )
                 # Collective: every rank dispatches every group, in the same order (also a
                 # rank without a shard in the group). The NCCL stream waits for the Adam above.
                 if (
@@ -1314,6 +1514,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             for flat_bucket in self._flat_adam_buckets:
                 adam(flat_bucket)
+        if owner_mx is not None:
+            quantize.finish_remaining()
         self._flat_adam_hparams.copy_(self._flat_adam_hparams_noop)
         # embedding_min_norm is rejected with the deferred step; the base hook is a no-op.
         self._post_optimizer_step()
@@ -1603,6 +1805,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
         checkpoint file by calling 'save_parameter_state()'.
         """
+        self._reject_owner_mx_checkpoint("state_dict")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
         inner_state_dict = self.optimizer.state_dict()
@@ -1683,6 +1886,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         - state_order : The index of a parameter within the shared parameter
             list.
         """
+        self._reject_owner_mx_checkpoint("load_state_dict")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
         # The inner optimizer's state is replaced below; with use_flat_bucket_adam it is copied
@@ -2035,6 +2239,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         follows the internal structure of the Distributed Optimizer buckets)
         as opposed to model-centric (typical structure of PyT optimizers)
         """
+        self._reject_owner_mx_checkpoint("get_parameter_state_dp_reshardable")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
         state = {
@@ -2096,6 +2301,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             dict or None: optimizer state dict on DP rank 0, or all ranks if return_on_all_ranks.
                 Returns None on non-zero DP ranks when return_on_all_ranks=False.
         """
+        self._reject_owner_mx_checkpoint("get_parameter_state_dp_zero")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
         # Data parallelism variables.
@@ -2223,6 +2429,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to save parameter state to.
         """
+        self._reject_owner_mx_checkpoint("save_parameter_state")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
 
@@ -2315,6 +2522,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         Regular state dict parameters are saved on DP rank 0 and loaded on all ranks.
         """
+        self._reject_owner_mx_checkpoint("sharded_state_dict")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
         if sharding_type is not None:
@@ -3471,6 +3679,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to load parameter state from.
         """
+        self._reject_owner_mx_checkpoint("load_parameter_state")
         # A deferred update (flat_adam_deferred_in_graph) must be applied first.
         self.flush_deferred_step()
         if self.is_stub_optimizer:
@@ -3893,7 +4102,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         world_range.start : world_range.end
                     ]
 
-                    if self._is_distopt_quantized_param(model_param):
+                    if is_owner_mxfp8_param(model_param):
+                        # owner_mxfp8_param_gather: BF16 into param_data; quantized by
+                        # owner_quantize after the step.
+                        shard_model_param.data.copy_(shard_main_param)
+                    elif self._is_distopt_quantized_param(model_param):
                         # FP8 params are quantized in the above "quantize_param_shard" function.
                         continue
                     elif is_nvfp4tensor(model_param):
@@ -3936,6 +4149,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self._copy_main_params_to_param_buffer()
         else:
             self._copy_main_params_to_model_params()
+            if self._owner_mx_states:
+                # owner_mxfp8_param_gather: quantize this rank's shard for the param sync.
+                self._owner_mx_runner.run_eager()
 
     @torch.no_grad()
     def quantize_and_sync_model_params_from_main_params(self) -> None:
@@ -4223,7 +4439,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # Use param from state_dict to initialize main_param
                         model_param = model_param_to_state_dict_param_map[model_param]
 
-                    if self._is_distopt_quantized_param(model_param):
+                    if is_owner_mxfp8_param(model_param):
+                        # owner_mxfp8_param_gather: the BF16 values in param_data.
+                        shard_model_param = getattr(model_param, BF16_SHADOW_ATTR).view(-1)[
+                            param_range.start : param_range.end
+                        ]
+                    elif self._is_distopt_quantized_param(model_param):
                         if self._is_grouped_quantized_tensor(model_param):
                             dequantized_model_param = model_param.float()
                         else:
@@ -4240,6 +4461,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Copy model groups to shard groups.
         copy_group_params(self.model_float16_groups, self.shard_fp32_from_float16_groups)
         copy_group_params(self.model_fp32_groups, self.shard_fp32_groups)
+
+        # owner_mxfp8_param_gather: the MXFP8 params follow the (full) BF16 values in param_data.
+        if state_dict is None:
+            for owner_state in self._owner_mx_states:
+                owner_state.requantize_full()
 
     def start_param_sync_for_bucket_group_subset(self) -> None:
         """Trigger ``start_param_sync`` on DistOpt-managed bucket groups only.
@@ -4284,6 +4510,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 timers('optimizer-inner-step').stop()
         else:
             update_successful = super().step_with_ready_grads()
+
+        # owner_mxfp8_param_gather: quantize this rank's shard of the new BF16 params into the
+        # MXFP8 planes and scales for the next param all-gather. With flat_adam_deferred_in_graph
+        # the deferred step has done it, bucket group by bucket group (_init_owner_mx_deferred).
+        if (
+            update_successful
+            and self._owner_mx_states
+            and not (self._use_flat_bucket_adam and self.config.flat_adam_deferred_in_graph)
+        ):
+            self._owner_mx_runner()
 
         should_sync_params = not self.ddp_config.overlap_param_gather and not getattr(
             self, '_defer_param_sync', False

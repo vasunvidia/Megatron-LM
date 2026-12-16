@@ -41,6 +41,7 @@ from ..fp8_utils import (
 from ..optimizer.param_layout import pad_bucket_end, pad_param_start
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
+from .owner_mxfp8_param_gather import is_owner_mxfp8_param
 from .param_gather import (
     _compact_param_gather_uses_grad_buffer,
     _copy_back_layerwise_gather,
@@ -154,6 +155,9 @@ class _ParamAndGradBucket:
             global_start, global_end, _ = param_index_map[param]
             self.param_to_index[param] = (global_start - offset, global_end - offset)
         self.params_with_extra_main_grads = params_with_extra_main_grads
+
+        # owner_mxfp8_param_gather: per-bucket state (set by the buffer), None otherwise.
+        self.owner_mx = None
 
         # Layer-wise optimizer attributes for async param gather.
         self.layerwise_params_list = None
@@ -430,9 +434,15 @@ class _ParamAndGradBucketGroup:
                 bucket.grad_data.zero_()
             return
 
+        # owner_mxfp8_param_gather: scales and BF16 params of mixed buckets from the planes.
+        for bucket in self.buckets:
+            if bucket.owner_mx is not None:
+                bucket.owner_mx.post_gather()
         # Inference packing may redirect plain parameters into serving buffers.
         # Copy only after all-gather: each optimizer rank updates just a shard.
         for bucket in self.buckets:
+            if bucket.owner_mx is not None:
+                continue
             for param in bucket.params:
                 if _param_uses_quantized_storage(param) or is_grouped_tensor(param):
                     continue
@@ -483,7 +493,7 @@ class _ParamAndGradBucketGroup:
         quantized_params = []
         for bucket in self.buckets:
             for param in bucket.params:
-                if _param_uses_quantized_storage(param):
+                if _param_uses_quantized_storage(param) and not is_owner_mxfp8_param(param):
                     quantized_params.append(param)
         if len(quantized_params) > 0:
             post_all_gather_processing(quantized_params)
@@ -590,10 +600,15 @@ class _ParamAndGradBucketGroup:
             # Standard distributed optimizer path: use _coalescing_manager.
             # all_gather_into_tensor writes directly into a contiguous output buffer and
             # does not need a copy-back step, so coalescing works correctly.
-            with _coalescing_manager(
-                self.intra_distributed_optimizer_instance_group, async_ops=async_op
-            ) as cm:
+            group = self.intra_distributed_optimizer_instance_group
+            with _coalescing_manager(group, async_ops=async_op) as cm:
                 for idx, bucket in enumerate(self.buckets):
+                    if bucket.owner_mx is not None:
+                        # owner_mxfp8_param_gather: MXFP8 data planes (2 x 1 byte per element,
+                        # the bytes of the BF16 all-gather) and E8M0 scale planes (2 x 1/16).
+                        for output, local in bucket.owner_mx.gathers:
+                            dist_all_gather_func(output, local, group=group, async_op=async_op)
+                        continue
                     local_data_view = self._local_shard_view(idx, BufferType.PARAM)
                     if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
                         bucket._stage_layerwise_mxfp8_params(
@@ -612,6 +627,11 @@ class _ParamAndGradBucketGroup:
                 # (async_op=False) is used, `cm` is not None. Manually set to None for
                 # consistency with prior code.
                 self.param_gather_handle = None
+                if not (force_sync and self.ddp_config.overlap_param_gather):
+                    # Owner MXFP8 buckets: scales and BF16 params come out of the planes.
+                    for bucket in self.buckets:
+                        if bucket.owner_mx is not None:
+                            bucket.owner_mx.post_gather()
         if force_sync and self.ddp_config.overlap_param_gather:
             self._post_param_sync()
         self.param_gather_dispatched = True
@@ -999,7 +1019,9 @@ def group_params_for_buffers(
         assert param.requires_grad
 
         param_dtype = param.dtype
-        if _param_uses_quantized_storage(param):
+        # Owner-side MXFP8 params keep the BF16 buffer (and so the BF16 layout): their MXFP8 bytes
+        # live in separate planes and the BF16 buffer holds the optimizer output.
+        if _param_uses_quantized_storage(param) and not is_owner_mxfp8_param(param):
             param_dtype = torch.uint8
         grad_dtype = torch.float if grad_reduce_in_fp32 else param.dtype
         is_expert_parallel = not getattr(param, 'allreduce', True)
@@ -1240,7 +1262,12 @@ class _ParamAndGradBuffer:
         self.nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.param_nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.nccl_grad_pool_is_separate: bool = self.nccl_ub and self.ddp_config.grad_buffer_offload
-        has_mxfp8_params = any(is_mxfp8tensor(p) or is_grouped_mxfp8tensor(p) for p in self.params)
+        # Owner-side MXFP8 params (owner_mxfp8_param_gather) gather through their own planes, not
+        # through the grad buffer, so they do not count here.
+        has_mxfp8_params = any(
+            (is_mxfp8tensor(p) or is_grouped_mxfp8tensor(p)) and not is_owner_mxfp8_param(p)
+            for p in self.params
+        )
         if self.ddp_config.fp4_param_gather:
             other_quantized = [
                 name
@@ -1275,6 +1302,18 @@ class _ParamAndGradBuffer:
                 "mxfp8 and fp8_param) with fp4_param_gather require "
                 "reuse_grad_buf_for_mxfp8_param_ag."
             )
+        # owner_mxfp8_param_gather: the BF16 param buffer aliases the grad buffer (the optimizer
+        # writes the BF16 shard in place of its consumed grads, the owner quantize reads it there);
+        # the MXFP8 bytes travel in separate planes and the BF16 params of these buffers get their
+        # own storage (assembled from the planes after the all-gather).
+        self.owner_mx_buffer = any(is_owner_mxfp8_param(p) for p in self.params)
+        if self.owner_mx_buffer:
+            assert self.num_optimizer_shards is not None and not self.has_nvfp4_params
+            assert self.grad_dtype == self.param_dtype == torch.bfloat16, (
+                "owner_mxfp8_param_gather needs BF16 params and BF16 grads "
+                f"(got {self.param_dtype}, {self.grad_dtype})"
+            )
+            assert not self.nccl_grad_pool_is_separate
         uses_shared_param_grad_buffer = self.num_optimizer_shards is not None and has_mxfp8_params
         # Whether the param all-gather of this buffer reuses grad_data. In an FP4 model with MXFP8
         # non-expert params (fp4_param_gather), only the buffers holding MXFP8 params do; NVFP4
@@ -1387,13 +1426,28 @@ class _ParamAndGradBuffer:
                         raise
             else:
                 with mem_alloc_context():
-                    if self.num_optimizer_shards is not None:
+                    if self.num_optimizer_shards is not None and not self.owner_mx_buffer:
                         allocate_param_buffer()
                     if self.nccl_ub:
                         allocate_grad_buffer()
                 # Without nccl_ub the pool (if any) backs only param_data; grads stay plain.
                 if not self.nccl_ub:
                     allocate_grad_buffer()
+                if self.owner_mx_buffer:
+                    self.param_data = self.grad_data
+                    # Own storage of the BF16 (non-owner-MXFP8) params, in buffer order.
+                    self.owner_bf16_offsets = {}
+                    side_numel = 0
+                    for p in sorted(
+                        (p for p in self.params if not is_owner_mxfp8_param(p)),
+                        key=lambda q: self.param_index_map[q][0],
+                    ):
+                        self.owner_bf16_offsets[p] = side_numel
+                        # 64-element aligned (vectorized plane copies).
+                        side_numel += (p.data.nelement() + 63) // 64 * 64
+                    self.owner_bf16_storage = torch.zeros(
+                        side_numel, dtype=self.param_dtype, device=torch.cuda.current_device()
+                    )
 
         self.grad_data_size = 0
         self.param_data_size = 0
@@ -1460,7 +1514,26 @@ class _ParamAndGradBuffer:
             #   TE GroupedTensor + NVFP4      -> remap packed rowwise bytes
             #   TE GroupedTensor + MXFP8      -> unsupported here; require grad-buffer AG reuse
             #   TE GroupedTensor + BF16/FP16  -> remap grouped rowwise_data
-            if not self.uses_mxfp8_grad_buf_ag or not _param_uses_quantized_storage(param):
+            if is_owner_mxfp8_param(param):
+                # Owner-side MXFP8: OwnerMXFP8BufferState (below) attaches the MXFP8 storage.
+                pass
+            elif self.owner_mx_buffer:
+                # BF16 param of an owner-MXFP8 buffer: own storage (param_data is the grad buffer).
+                offset = self.owner_bf16_offsets[param]
+                side_view = self.owner_bf16_storage[offset : offset + param.data.nelement()]
+                if is_grouped_tensor(param):
+                    modify_grouped_tensor_rowwise_storage(param, side_view)
+                elif type(param.data) is torch.Tensor:
+                    old_param_data = param.data
+                    param.data = side_view.view(param.data.shape)
+                    param.data.detach().copy_(old_param_data)
+                    del old_param_data
+                else:
+                    raise RuntimeError(
+                        "owner_mxfp8_param_gather: unsupported parameter type in an "
+                        f"owner-MXFP8 buffer: {type(param)}"
+                    )
+            elif not self.uses_mxfp8_grad_buf_ag or not _param_uses_quantized_storage(param):
                 if self.param_data is not None:
                     if not is_grouped_tensor(param):
                         # Plain NVFP4: remap packed rowwise bytes only.
@@ -1607,6 +1680,12 @@ class _ParamAndGradBuffer:
             self.buckets.append(
                 _create_bucket(cur_bucket_id, bucket_params, bucket_params_with_extra_main_grads)
             )
+
+        self.owner_mx_state = None
+        if any(is_owner_mxfp8_param(p) for p in self.params):
+            from .owner_mxfp8_param_gather import OwnerMXFP8BufferState
+
+            self.owner_mx_state = OwnerMXFP8BufferState(self, mem_alloc_context)
         # Log buckets for all PP stages.
         if logger.isEnabledFor(logging.INFO) and self.is_buffer_log_rank:
             log_strs = []
