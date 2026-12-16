@@ -423,6 +423,12 @@ class _ParamAndGradBucketGroup:
         self.is_last_microbatch = True
         self.grad_reduce_finished = False
 
+    def _run_param_gather_hooks(self):
+        for bucket in self.buckets:
+            hook = getattr(bucket, 'param_gather_hook', None)
+            if hook is not None:
+                hook.post_gather()
+
     def _post_param_sync(self):
         """Run post-processing after param all-gather completes."""
         if self.num_optimizer_shards is None:
@@ -446,6 +452,7 @@ class _ParamAndGradBucketGroup:
         for bucket in self.buckets:
             if bucket.owner_mx is not None:
                 bucket.owner_mx.post_gather()
+        self._run_param_gather_hooks()
         # Inference packing may redirect plain parameters into serving buffers.
         # Copy only after all-gather: each optimizer rank updates just a shard.
         for bucket in self.buckets:
@@ -633,6 +640,18 @@ class _ParamAndGradBucketGroup:
                         bucket._stage_layerwise_mxfp8_params(
                             local_data_view, self.intra_distributed_optimizer_instance_rank
                         )
+                    hook = getattr(bucket, 'param_gather_hook', None)
+                    if hook is not None:
+                        # The hook gathers its own (e.g. quantized) representation of the
+                        # bucket's params instead of the bf16 param buffer.
+                        out_buf, in_buf = hook.gather_buffers()
+                        dist_all_gather_func(
+                            out_buf,
+                            in_buf,
+                            group=self.intra_distributed_optimizer_instance_group,
+                            async_op=async_op,
+                        )
+                        continue
                     dist_all_gather_func(
                         bucket.param_data,
                         local_data_view,

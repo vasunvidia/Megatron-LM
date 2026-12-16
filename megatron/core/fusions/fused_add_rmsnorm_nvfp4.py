@@ -19,6 +19,8 @@ from typing import Optional, Tuple
 
 import torch
 
+from megatron.core.utils import ensure_params_ready
+
 try:
     from transformer_engine.pytorch.fused_add_rmsnorm import fused_add_rmsnorm_nvfp4
 
@@ -65,4 +67,8 @@ def fused_add_rmsnorm(
     if bias is not None or float(prob) != 0.0:
         return None
     weight, eps = consumer
+    # The consumer's RMSNorm weight is read here, ahead of the consuming module's forward
+    # pre-hook (for the next layer's QKV projection, ahead of that layer), so finish its
+    # parameter all-gather first.
+    ensure_params_ready([weight])
     return fused_add_rmsnorm_nvfp4(x, residual, weight, eps)

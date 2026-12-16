@@ -287,3 +287,22 @@ class TestFusedAddRMSNormNVFP4:
         on = _run(block, x0, grad)
         assert counts == {"adds": fused, "casts": fused}
         _assert_bitwise_equal(off, on)
+
+
+def test_consumer_weight_ready_before_read(monkeypatch):
+    """The consumer's RMSNorm weight is published (its param all-gather finished) before the
+    fused kernel reads it, also when it belongs to the next layer."""
+    from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
+
+    events = []
+    weight = torch.nn.Parameter(torch.ones(256, device="cuda", dtype=torch.bfloat16))
+    setattr(weight, PARAM_READY_CALLBACK_ATTR, lambda: events.append("ready"))
+
+    def fake_fused(x, residual, w, eps):
+        events.append("read")
+        return x + residual
+
+    monkeypatch.setattr(fused_add_rmsnorm_module, "fused_add_rmsnorm_nvfp4", fake_fused)
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    out = fused_add_rmsnorm_module.fused_add_rmsnorm((x, None), x, 0.0, (weight, 1e-5))
+    assert out is not None and events == ["ready", "read"]
