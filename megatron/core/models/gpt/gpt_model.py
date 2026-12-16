@@ -361,11 +361,14 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 self.embedding_activation_buffer = None
                 self.grad_output_buffer = None
 
-            output_layer_cls = (
-                TELMHeadColumnParallelLinear
-                if is_mxfp8_output_proj_active(config)
-                else tensor_parallel.ColumnParallelLinear
-            )
+            output_layer_kwargs = {}
+            if is_mxfp8_output_proj_active(config):
+                output_layer_cls = TELMHeadColumnParallelLinear
+            else:
+                output_layer_cls = tensor_parallel.ColumnParallelLinear
+                if getattr(config, "fp8_output_proj_fprop_only", False):
+                    # MXFP8 forward GEMM; the BF16 ColumnParallelLinear backward is kept.
+                    output_layer_kwargs["mxfp8_fprop"] = True
             self.output_layer = output_layer_cls(
                 config.hidden_size,
                 self.vocab_size,
@@ -385,6 +388,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 tp_group=self.pg_collection.tp,
                 pg_collection=self.pg_collection,
                 output_dtype=self.logit_dtype,
+                **output_layer_kwargs,
             )
             if config.cross_entropy_mxfp8_grad and isinstance(
                 self.output_layer, TELMHeadColumnParallelLinear
@@ -409,6 +413,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         if self.pre_process or self.post_process or self.mtp_process:
             self.setup_embeddings_and_output_layer()
 
+        self._tag_output_weight_for_grad_sync()
+
         if has_config_logger_enabled(self.config):
             log_config_to_disk(
                 self.config, self.state_dict(), prefix=f'{type(self).__name__}_init_ckpt'
@@ -417,6 +423,29 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             if hasattr(module, 'finish_init'):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+
+    def _tag_output_weight_for_grad_sync(self) -> None:
+        """TransformerConfig.defer_output_layer_wgrad / output_layer_own_grad_bucket: tag the
+        output weight (read by DDP and the distributed optimizer's bucket layout)."""
+        defer = getattr(self.config, "defer_output_layer_wgrad", False)
+        own_bucket = getattr(self.config, "output_layer_own_grad_bucket", False)
+        if not (defer or own_bucket) or not self.post_process:
+            return
+        if self.share_embeddings_and_output_weights:
+            # The tied weight also gets the embedding's gradient: nothing to defer or separate.
+            return
+        weight = getattr(self.output_layer, "weight", None)
+        if weight is None or not weight.requires_grad:
+            return
+        if own_bucket:
+            weight.grad_reduce_own_bucket = True
+        if defer:
+            from megatron.core.distributed.deferred_wgrad import (
+                DEFERRED_WGRAD_ATTR,
+                DeferredWeightGrad,
+            )
+
+            setattr(weight, DEFERRED_WGRAD_ATTR, DeferredWeightGrad("output_layer.weight"))
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.

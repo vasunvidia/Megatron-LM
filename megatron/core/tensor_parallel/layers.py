@@ -318,6 +318,49 @@ def _zero_main_grad_before_first_write(weight: torch.Tensor) -> None:
         weight.main_grad.zero_()
 
 
+def _attached_deferred_wgrad(weight: torch.Tensor):
+    """The weight's ``DeferredWeightGrad`` (megatron.core.distributed.deferred_wgrad) when a
+    DistributedDataParallel owns it, else None (the weight-gradient GEMM then runs inline)."""
+    deferred = getattr(weight, "deferred_wgrad", None)
+    if deferred is None or not deferred.attached:
+        return None
+    return deferred
+
+
+def _main_grad_wgrad_gemm_accum(
+    weight: torch.Tensor, grad_output: torch.Tensor, total_input: torch.Tensor
+) -> None:
+    """``weight.main_grad += grad_output^T @ total_input`` with the fused (apex) kernels."""
+    if weight.main_grad.dtype == torch.float32:
+        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
+            total_input, grad_output, weight.main_grad
+        )
+    elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
+        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16(
+            total_input, grad_output, weight.main_grad
+        )
+    else:
+        raise RuntimeError("Unsupported gradient type for gradient accumulation fusion")
+
+
+def _make_deferred_main_grad_wgrad(
+    weight: torch.Tensor, grad_output: torch.Tensor, total_input: torch.Tensor
+) -> Callable[[], None]:
+    """The fused weight-gradient GEMM into ``weight.main_grad`` as a closure for a
+    ``DeferredWeightGrad``: the same zero fill (first write without DDP's zero fill) and the
+    same kernel as the inline path, with the overwrite decision taken at backward time."""
+    overwrite = getattr(weight, "overwrite_main_grad", False) and not getattr(
+        weight, "grad_added_to_main_grad", False
+    )
+
+    def wgrad():
+        if overwrite:
+            weight.main_grad.zero_()
+        _main_grad_wgrad_gemm_accum(weight, grad_output, total_input)
+
+    return wgrad
+
+
 class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
     """``F.embedding`` whose backward adds the weight gradient into ``weight.main_grad``.
 
@@ -580,13 +623,13 @@ class LinearWithFrozenWeight(torch.autograd.Function):
 
     @staticmethod
     @custom_fwd
-    def forward(ctx, input, weight, bias, allreduce_dgrad, tp_group, output_dtype):
+    def forward(ctx, input, weight, bias, allreduce_dgrad, tp_group, output_dtype, mxfp8_fprop):
         """Forward with frozen weight."""
         ctx.save_for_backward(weight)
         ctx.allreduce_dgrad = allreduce_dgrad
         ctx.tp_group = tp_group
         ctx.input_dtype = input.dtype
-        return _linear_forward(input, weight, bias, output_dtype)
+        return _linear_forward(input, weight, bias, output_dtype, mxfp8_fprop)
 
     @staticmethod
     @custom_bwd
@@ -607,7 +650,100 @@ class LinearWithFrozenWeight(torch.autograd.Function):
             # All-reduce. Note: here async and sync are effectively the same.
             torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
 
-        return grad_input, None, None, None, None, None
+        return grad_input, None, None, None, None, None, None
+
+
+# MXFP8 forward-GEMM-only linear (ColumnParallelLinear(mxfp8_fprop=True), used by the GPT
+# output layer under TransformerConfig.fp8_output_proj_fprop_only). The two quantizers are
+# stateless (MXFP8 computes its block scales from the tensor being quantized: no amax history,
+# no host-side state), so one pair is shared by every call and CUDA-graph capture needs nothing
+# special. Built lazily so that importing this module never requires Transformer Engine.
+_MXFP8_FPROP_QUANTIZERS: Optional[Tuple[Any, Any]] = None
+_MXFP8_FPROP_FALLBACK_WARNED = False
+MXFP8_FPROP_BLOCK_SIZE = 32
+
+
+def _get_mxfp8_fprop_quantizers() -> Tuple[Any, Any]:
+    """(input, weight) MXFP8 E4M3 quantizers producing the rowwise copy only.
+
+    Configured as Transformer Engine's ``Linear`` configures its forward quantizers under an
+    ``MXFP8BlockScaling`` recipe when no backward is recorded (rowwise usage only, internal
+    storage, GEMM-ready swizzled scales), so the forward GEMM is the one ``te.Linear`` runs.
+    """
+    global _MXFP8_FPROP_QUANTIZERS
+    if _MXFP8_FPROP_QUANTIZERS is None:
+        import transformer_engine_torch as tex
+
+        try:
+            from transformer_engine.pytorch import DType
+        except ImportError:  # TE before the DType enum moved out of transformer_engine_torch
+            DType = tex.DType
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        quantizers = []
+        for _ in range(2):
+            quantizer = MXFP8Quantizer(fp8_dtype=DType.kFloat8E4M3, rowwise=True, columnwise=False)
+            quantizer.internal = True
+            quantizer.optimize_for_gemm = True
+            quantizers.append(quantizer)
+        _MXFP8_FPROP_QUANTIZERS = (quantizers[0], quantizers[1])
+    return _MXFP8_FPROP_QUANTIZERS
+
+
+def mxfp8_fprop_shape_supported(input: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Whether an MXFP8 GEMM can run ``input @ weight.t()``: every operand dimension is a
+    multiple of the 32-element MXFP8 block (host-side shape check, no device sync)."""
+    rows = input.numel() // input.shape[-1] if input.shape[-1] else 0
+    return (
+        rows > 0
+        and input.shape[-1] % MXFP8_FPROP_BLOCK_SIZE == 0
+        and rows % MXFP8_FPROP_BLOCK_SIZE == 0
+        and weight.shape[0] % MXFP8_FPROP_BLOCK_SIZE == 0
+        and weight.shape[1] % MXFP8_FPROP_BLOCK_SIZE == 0
+    )
+
+
+def _mxfp8_fprop_linear_forward(
+    input: torch.Tensor, weight: torch.Tensor, output_dtype: Optional[torch.dtype]
+) -> torch.Tensor:
+    """``input @ weight.t()`` as one MXFP8 (E4M3, 1x32 block scales) GEMM.
+
+    Both operands are quantized on the fly and dropped after the GEMM; the caller's autograd
+    function keeps saving the high-precision ``input`` and ``weight``, so its backward is
+    unchanged. Falls back to the high-precision GEMM (warning once) when a dimension is not a
+    multiple of 32.
+    """
+    global _MXFP8_FPROP_FALLBACK_WARNED
+    if not mxfp8_fprop_shape_supported(input, weight):
+        if not _MXFP8_FPROP_FALLBACK_WARNED:
+            _MXFP8_FPROP_FALLBACK_WARNED = True
+            warnings.warn(
+                "MXFP8 forward GEMM needs every dimension to be a multiple of "
+                f"{MXFP8_FPROP_BLOCK_SIZE}; got input {tuple(input.shape)} and weight "
+                f"{tuple(weight.shape)}. Running this GEMM (and later ones of such shapes) in "
+                "high precision. Warned once."
+            )
+        return _linear_forward(input, weight, None, output_dtype)
+
+    # Deferred to avoid a circular import: transformer_engine imports tensor-parallel layers.
+    from megatron.core.extensions.transformer_engine import te_general_gemm
+
+    input_quantizer, weight_quantizer = _get_mxfp8_fprop_quantizers()
+    input_2d = input.reshape(-1, input.shape[-1])
+    if not input_2d.is_contiguous():
+        input_2d = input_2d.contiguous()
+    input_q = input_quantizer(input_2d)
+    weight_q = weight_quantizer(weight if weight.is_contiguous() else weight.contiguous())
+    output = torch.empty(
+        (*input.shape[:-1], weight.size(0)),
+        dtype=output_dtype if output_dtype is not None else input.dtype,
+        device=input.device,
+    )
+    # y = x w^T: TE's TN layout with the weight as A, the same call te.Linear's forward makes.
+    te_general_gemm(
+        weight_q, input_q, out_dtype=output.dtype, layout="TN", out=output.view(-1, weight.size(0))
+    )
+    return output
 
 
 def _linear_forward(
@@ -615,8 +751,15 @@ def _linear_forward(
     weight: torch.Tensor,
     bias: Optional[torch.Tensor],
     output_dtype: Optional[torch.dtype],
+    mxfp8_fprop: bool = False,
 ) -> torch.Tensor:
-    """Run a linear GEMM with an optional output dtype distinct from its input dtype."""
+    """Run a linear GEMM with an optional output dtype distinct from its input dtype.
+
+    ``mxfp8_fprop=True`` runs the GEMM in MXFP8 (no bias; see ``ColumnParallelLinear``).
+    """
+    if mxfp8_fprop:
+        assert bias is None, "mxfp8_fprop does not support a bias"
+        return _mxfp8_fprop_linear_forward(input, weight, output_dtype)
     if output_dtype is None or output_dtype == input.dtype:
         output = torch.matmul(input, weight.t())
         if bias is not None:
@@ -662,6 +805,7 @@ def linear_with_frozen_weight(
     wgrad_deferral_limit: None = None,
     gtp_remat_size: int = 1,
     output_dtype: Optional[torch.dtype] = None,
+    mxfp8_fprop: bool = False,
 ) -> torch.Tensor:
     """Linear layer execution with weight.requires_grad == False.
 
@@ -705,6 +849,9 @@ def linear_with_frozen_weight(
 
     output_dtype (torch.dtype optional): Optional GEMM output dtype. A dtype different from
         the input dtype requires Transformer Engine ``general_gemm``.
+
+    mxfp8_fprop (bool optional): Run the forward GEMM in MXFP8 (Transformer Engine); the
+        backward (dgrad) is unchanged. Requires bias=None. Defaults to False.
     """
 
     assert grad_output_buffer is None, (
@@ -728,7 +875,7 @@ def linear_with_frozen_weight(
     if gtp_remat_size > 1:
         weight = weight.all_gather_and_prefetch(fwd=True)
 
-    args = [input, weight, bias, allreduce_dgrad, tp_group, output_dtype]
+    args = [input, weight, bias, allreduce_dgrad, tp_group, output_dtype, mxfp8_fprop]
 
     return LinearWithFrozenWeight.apply(*args)
 
@@ -783,8 +930,14 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         tp_group,
         gtp_remat_size,
         output_dtype,
+        mxfp8_fprop=False,
     ):
-        """Forward."""
+        """Forward.
+
+        ``mxfp8_fprop`` changes only the forward GEMM (MXFP8, see ``_linear_forward``): the
+        high-precision ``input`` and ``weight`` are saved as always, so the backward below runs
+        the same dgrad / wgrad GEMMs on the same operands whichever forward GEMM ran.
+        """
         if gradient_accumulation_fusion and hasattr(weight, "main_grad"):
             main_grad = weight.main_grad
         else:
@@ -818,7 +971,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         else:
             total_input = input
 
-        return _linear_forward(total_input, weight, bias, output_dtype)
+        return _linear_forward(total_input, weight, bias, output_dtype, mxfp8_fprop)
 
     @staticmethod
     @custom_bwd
@@ -901,24 +1054,24 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         if ctx.gradient_accumulation_fusion:
             if wgrad_compute:
                 # In case of Megatron-FSDP, need to create main grad buffers in-place
+                deferred_wgrad = _attached_deferred_wgrad(weight)
                 if hasattr(weight, "__fsdp_param__"):
                     weight.main_grad = weight.get_main_grad()
                     _wgrad_gemm(weight.main_grad, grad_output, total_input)
+                elif deferred_wgrad is not None:
+                    # The same GEMM at the end of the backward pass (see
+                    # megatron.core.distributed.deferred_wgrad); overwrite vs. accumulate is
+                    # decided now, as the inline path below decides it.
+                    deferred_wgrad.defer(
+                        _make_deferred_main_grad_wgrad(weight, grad_output, total_input)
+                    )
                 else:
                     from megatron.core.distributed.grad_scale_fold import accumulate_scaled
 
                     _zero_main_grad_before_first_write(weight)
-                    if weight.main_grad.dtype == torch.float32:
-                        wgrad_gemm_accum = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32
-                    elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
-                        wgrad_gemm_accum = fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16
-                    else:
-                        raise RuntimeError(
-                            "Unsupported gradient type for gradient accumulation fusion"
-                        )
                     accumulate_scaled(
                         weight,
-                        lambda x, dy: wgrad_gemm_accum(x, dy, weight.main_grad),
+                        lambda x, dy: _main_grad_wgrad_gemm_accum(weight, dy, x),
                         total_input,
                         grad_output,
                     )
@@ -979,12 +1132,26 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
             )
 
         if ctx.allreduce_dgrad:
             handle.wait()
 
-        return grad_input, grad_weight, grad_bias, None, None, None, None, None, None, None, None
+        return (
+            grad_input,
+            grad_weight,
+            grad_bias,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def linear_with_grad_accumulation_and_async_allreduce(
@@ -999,6 +1166,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     gtp_remat_size: int = 1,
     output_dtype: Optional[torch.dtype] = None,
+    mxfp8_fprop: bool = False,
 ) -> torch.Tensor:
     """Linear layer execution with asynchronous communication and
     gradient accumulation fusion in backprop.
@@ -1064,6 +1232,11 @@ def linear_with_grad_accumulation_and_async_allreduce(
 
         output_dtype (torch.dtype optional): Optional GEMM output dtype. A dtype different from
             the input dtype requires Transformer Engine ``general_gemm``.
+
+        mxfp8_fprop (bool optional): Run only the forward GEMM in MXFP8 (Transformer Engine,
+            E4M3 with 1x32 block scales). The backward (dgrad, wgrad, gradient accumulation
+            fusion, communication) is the unchanged high-precision one. Requires bias=None.
+            Defaults to False.
     """
 
     tp_group = get_tensor_model_parallel_group_if_none(tp_group)
@@ -1080,6 +1253,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
         tp_group,
         gtp_remat_size,
         output_dtype,
+        mxfp8_fprop,
     ]
 
     if not linear_with_grad_accumulation_and_async_allreduce.warned:
@@ -1161,6 +1335,16 @@ class ColumnParallelLinear(torch.nn.Module):
         pg_collection:
             Optional process group collection. Used to resolve the generalized tensor
             parallel remat group; falls back to the global parallel state when omitted.
+        mxfp8_fprop:
+            If True, run the forward GEMM in MXFP8 (Transformer Engine, E4M3 with 1x32 block
+            scales, operands quantized on the fly) while the backward stays exactly the
+            high-precision one of this layer: the forward still saves the high-precision input
+            and weight, and dgrad, wgrad, gradient accumulation fusion into ``main_grad``,
+            ``defer_embedding_wgrad_compute`` and the tensor/sequence-parallel communication are
+            unchanged. Used by the GPT output layer under
+            ``TransformerConfig.fp8_output_proj_fprop_only``. Requires Transformer Engine,
+            ``bias=False``, no generalized tensor parallelism, and ``input_size`` and the
+            per-partition ``output_size`` multiples of 32. Defaults to False.
     """
 
     def __init__(
@@ -1185,6 +1369,7 @@ class ColumnParallelLinear(torch.nn.Module):
         name: str | None = None,
         output_dtype: Optional[torch.dtype] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
+        mxfp8_fprop: bool = False,
     ):
         super(ColumnParallelLinear, self).__init__()
 
@@ -1341,12 +1526,37 @@ class ColumnParallelLinear(torch.nn.Module):
                 "`allreduce_dgrad` and `sequence_parallel` cannot be enabled at the same time."
             )
 
+        self.mxfp8_fprop = bool(mxfp8_fprop)
+        if self.mxfp8_fprop:
+            self._check_mxfp8_fprop_supported(bias)
+
         # Hook adding a default empty _extra_state for state dict
         self._register_load_state_dict_pre_hook(
             lambda state_dict, prefix, *args, **kwargs: state_dict.setdefault(
                 f"{prefix}_extra_state"
             )
         )
+
+    def _check_mxfp8_fprop_supported(self, bias: bool) -> None:
+        """Raise unless the MXFP8 forward GEMM (``mxfp8_fprop``) supports this layer."""
+        # Deferred to avoid a circular import: transformer_engine imports tensor-parallel layers.
+        from megatron.core.extensions.transformer_engine import te_general_gemm
+
+        if not HAVE_TE or te_general_gemm is None:
+            raise ValueError("mxfp8_fprop requires Transformer Engine (general_gemm).")
+        if bias:
+            raise ValueError("mxfp8_fprop does not support a bias.")
+        if self.gtp_remat_size > 1:
+            raise ValueError("mxfp8_fprop does not support generalized tensor parallelism.")
+        if (
+            self.input_size % MXFP8_FPROP_BLOCK_SIZE
+            or self.output_size_per_partition % MXFP8_FPROP_BLOCK_SIZE
+        ):
+            raise ValueError(
+                f"mxfp8_fprop needs input_size ({self.input_size}) and the per-partition "
+                f"output_size ({self.output_size_per_partition}) to be multiples of "
+                f"{MXFP8_FPROP_BLOCK_SIZE}."
+            )
 
     def _forward_impl(self, input, weight, *args, **kwargs):
         if not weight.requires_grad:
@@ -1454,6 +1664,7 @@ class ColumnParallelLinear(torch.nn.Module):
             tp_group=self.tp_group,
             gtp_remat_size=self.gtp_remat_size,
             output_dtype=self.output_dtype if output_dtype is None else output_dtype,
+            mxfp8_fprop=getattr(self, "mxfp8_fprop", False),
         )
 
         gather_output = self.gather_output

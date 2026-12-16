@@ -1109,13 +1109,24 @@ def _compute_default_per_buffer_param_layout(
     bucket_id = 0
 
     for param in params[::-1]:
+        own_bucket = getattr(param, "grad_reduce_own_bucket", False)
+        if own_bucket and len(bucket_params) > 0:
+            # A param tagged for a bucket of its own (TransformerConfig.
+            # output_layer_own_grad_bucket): close the open bucket before it.
+            per_bucket_numel_unpadded.append(param_start_index - bucket_start_index)
+            bucket_indices.append((bucket_start_index, param_start_index))
+            bucket_start_index = param_start_index
+            bucket_params = set()
+            bucket_id += 1
         param_start_index = pad_param_start(param_start_index)
         this_numel = param.data.nelement()
         param_end_index = param_start_index + this_numel
         param_index_map[param] = (param_start_index, param_end_index, bucket_id)
         bucket_params.add(param)
 
-        if bucket_size is not None and (param_end_index - bucket_start_index) >= bucket_size:
+        if own_bucket or (
+            bucket_size is not None and (param_end_index - bucket_start_index) >= bucket_size
+        ):
             per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
             bucket_indices.append((bucket_start_index, param_end_index))
             bucket_start_index = param_end_index

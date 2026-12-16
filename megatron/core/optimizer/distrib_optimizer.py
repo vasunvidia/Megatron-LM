@@ -729,8 +729,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         """Compute how parameters should be laid out in the contiguous buffer.
 
         Iterates params in reverse order (backprop order), applies 64-byte param
-        alignment, bucket-end padding for DP divisibility, and shared-embedding
-        bucket splitting.
+        alignment, bucket-end padding for DP divisibility, and shared-embedding (and
+        ``grad_reduce_own_bucket``) bucket splitting.
 
         Args:
             params: List of parameters to lay out.
@@ -755,7 +755,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 )
 
         def _does_param_require_new_bucket(param):
-            return getattr(param, "shared_embedding", False)
+            # A shared embedding, or a param tagged for a bucket of its own (the GPT output
+            # weight under TransformerConfig.output_layer_own_grad_bucket).
+            return getattr(param, "shared_embedding", False) or getattr(
+                param, "grad_reduce_own_bucket", False
+            )
 
         param_index_map = {}
         bucket_indices = []
