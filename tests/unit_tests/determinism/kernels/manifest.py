@@ -285,6 +285,28 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
+        name="fused_qkv_rope_fp8",
+        sources=("megatron/core/fusions/fused_qkv_rope_fp8.py",),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            "tests/unit_tests/fusions/test_fused_qkv_rope_fp8.py",
+        ),
+        kind="triton",
+        notes="Fused QKV RoPE + FP8 cast forward and the MCORE_FAST_QKV_ROPE_BWD RoPE backward: "
+        "elementwise rotations with unique stores. The backward replays under contention here; "
+        "both directions are checked bitwise against TE in test_fused_qkv_rope_fp8.py.",
+    ),
+    KernelEntry(
+        name="fused_add_rmsnorm_nvfp4",
+        sources=("megatron/core/fusions/fused_add_rmsnorm_nvfp4.py",),
+        tests=("tests/unit_tests/fusions/test_fused_add_rmsnorm_nvfp4.py",),
+        kind="dispatch",
+        notes="MCORE_FUSED_ADD_RMSNORM_NVFP4 calls Transformer Engine's fused_add_rmsnorm_nvfp4 "
+        "(tex.rmsnorm_fwd_add_rht_amax, then tex.nvfp4_quantize_with_amax in the consuming "
+        "RMSNorm). The test checks a TransformerBlock's outputs and gradients bitwise against the "
+        "unfused path, with a replay of the unfused path as determinism control.",
+    ),
+    KernelEntry(
         name="fused_pad_routing_map",
         sources=("megatron/core/fusions/fused_pad_routing_map.py",),
         tests=(K + "test_fused_triton_kernels.py",),

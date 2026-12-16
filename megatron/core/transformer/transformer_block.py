@@ -15,6 +15,7 @@ from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fusions.fused_add_rmsnorm_nvfp4 import is_fused_add_rmsnorm_nvfp4_enabled
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.fused_layer_norm import FusedLayerNorm
@@ -33,6 +34,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import (
     BaseTransformerLayer,
+    TransformerLayer,
     get_transformer_layer_offset,
 )
 from megatron.core.transformer.utils import sharded_state_dict_default
@@ -402,6 +404,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         )
         if self.config.cuda_graph_impl == "local":
             annotate_first_last_layer(self.layers)
+        if is_fused_add_rmsnorm_nvfp4_enabled(self.config):
+            # The MLP residual add of each layer feeds the QKV RMSNorm of the next one
+            for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
+                if isinstance(layer, TransformerLayer) and isinstance(next_layer, TransformerLayer):
+                    layer.set_next_layer(next_layer)
 
         # @TODO: add back account_for_embedding_in_pipeline_split (see issue #293)
         # In pipeline parallelism, we want to add this LN only to the last stage of the pipeline
