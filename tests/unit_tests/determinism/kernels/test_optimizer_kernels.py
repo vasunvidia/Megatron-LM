@@ -11,16 +11,20 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
 
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
+    fully_sharded_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
@@ -78,6 +82,34 @@ class TestGradNormAndClip:
 
         assert_replays_bit_exact(
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
+        )
+
+    def test_fully_sharded_grad_norm_replays(self):
+        """Replay fused FP32, BF16, and FP16 gradient norms under side-stream contention."""
+        if fully_sharded_optimizer._te_l2_norm is None:
+            pytest.skip("Requires Transformer Engine multi-tensor L2")
+        seeded()
+        group = torch.distributed.group.WORLD
+        mesh = DeviceMesh.from_group(group, "cuda")
+        dtypes = (torch.float32, torch.bfloat16, torch.float16)
+        params = []
+        for index, local_grad in enumerate(_grads(num=16)):
+            local_grad = local_grad.to(dtypes[index % len(dtypes)])
+            grad = DTensor.from_local(local_grad, mesh, [Shard(0)])
+            param = torch.nn.Parameter(torch.zeros_like(grad))
+            param.grad = grad
+            params.append(param)
+        optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
+        optimizer.optimizer = SimpleNamespace(param_groups=[{"params": params}])
+        optimizer.grad_stats_parallel_group = group
+
+        assert_replays_bit_exact(
+            optimizer.get_grad_norm,
+            (),
+            replays=8,
+            backward=False,
+            contention=True,
+            what="FullyShardedOptimizer.get_grad_norm",
         )
 
     def test_clip_grad_by_total_norm_replays(self):
@@ -202,6 +234,40 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
         assert len(got) == len(ref)
         for j, (a, b) in enumerate(zip(ref, got)):
             assert bytes_equal(a, b), f"Adam tensor {j} differs on replay {i}"
+
+
+@pytest.mark.parametrize("clip_grad", [1.0, 0.0])
+def test_flat_bucket_adam_step_replays(clip_grad):
+    """Replay params, main params and Adam moments of the flat-bucket Adam step."""
+    from tests.unit_tests.optimizer.test_flat_bucket_adam import HAVE_FLAT_ADAM, _build, _train
+
+    if not HAVE_FLAT_ADAM:
+        pytest.skip("Transformer Engine multi_tensor_adam_flat is required")
+    Utils.initialize_model_parallel()
+
+    def run():
+        seeded()
+        model, optimizer = _build(True, clip_grad, bucket_size=2000)
+        with RacingStreams():
+            _train(model, optimizer, steps=3, loss_scale=1000.0)
+        torch.cuda.synchronize()
+        out = [p.detach().clone() for p in model.parameters()]
+        for opt in getattr(optimizer, "chained_optimizers", [optimizer]):
+            for group in opt.optimizer.param_groups:
+                for main in group["params"]:
+                    out += [main.detach().clone()]
+                    out += [opt.optimizer.state[main][k].clone() for k in ("exp_avg", "exp_avg_sq")]
+        return out
+
+    try:
+        ref = run()
+        for i in range(1, 4):
+            got = run()
+            assert len(got) == len(ref)
+            for j, (a, b) in enumerate(zip(ref, got)):
+                assert bytes_equal(a, b), f"flat Adam tensor {j} differs on replay {i}"
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
