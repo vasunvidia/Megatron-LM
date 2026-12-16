@@ -299,11 +299,12 @@ class _ParamAndGradBucketGroup:
                 self.params.add(param)
 
         self.next_param_gather_bucket_group = None
-        # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
-        # points to the bucket group whose grad-reduce was dispatched immediately before mine in
-        # the backward pass. start_grad_sync drains this predecessor before dispatching its own
-        # collective, so the predecessor's intermediate all-to-all buffer is freed before the new
-        # one is allocated.
+        # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on
+        # (distance 1) or with max_in_flight_grad_reduces=N (distance N): points to the bucket
+        # group whose grad-reduce was dispatched N groups before mine in the backward pass.
+        # start_grad_sync drains this predecessor before dispatching its own collective, so the
+        # predecessor's intermediate all-to-all buffer is freed before the new one is allocated
+        # (fp32 accumulation), and at most N collectives of the chain are in flight (pacing).
         self.previous_grad_reduce_bucket_group = None
 
         if self.ddp_config.num_distributed_optimizer_instances > 1:
@@ -674,22 +675,35 @@ class _ParamAndGradBucketGroup:
             # already been dispatched.
             return
 
-        # Drain the predecessor bucket group's reduce-scatter before allocating ours. Only
-        # linked under reduce_scatter_with_fp32_accumulation, which holds an intermediate
-        # all-to-all output tensor pinned until .wait() runs. We only drain when the
+        # Drain the predecessor bucket group's reduce-scatter before allocating ours. Linked
+        # under reduce_scatter_with_fp32_accumulation, which holds an intermediate all-to-all
+        # output tensor pinned until .wait() runs, and under max_in_flight_grad_reduces, which
+        # bounds the number of collectives in flight. We only drain when the
         # predecessor has actually been dispatched this iteration (grad_reduce_handle set):
         # backward param ordering does not always match bucket linkage order (e.g. NVFP4
         # bucket layouts), so the predecessor may not have fired yet when we arrive here.
         # In that case the predecessor will dispatch and drain on its own once its params
         # become ready. The end-of-step finalize loop still catches any bucket that
         # neither a successor nor itself drained.
-        if (
-            self.previous_grad_reduce_bucket_group is not None
-            and self.previous_grad_reduce_bucket_group.grad_reduce_handle is not None
+        # The drain only waits on the collective (and runs the post-reduce hooks); it leaves
+        # the predecessor's param all-gather flags alone, which finish_grad_sync resets for
+        # the next iteration only when the end-of-step finalize loop reaches it.
+        previous = self.previous_grad_reduce_bucket_group
+        if previous is not None and previous.grad_reduce_handle is not None:
+            previous._finish_overlapped_grad_sync(force_all_reduce=force_all_reduce)
+        elif (
+            previous is not None
+            and not previous.grad_reduce_finished
+            and not getattr(self, '_out_of_order_dispatch_logged', False)
         ):
-            self.previous_grad_reduce_bucket_group.finish_grad_sync(
-                force_all_reduce=force_all_reduce
-            )
+            # Dispatched before the linked predecessor: nothing to drain, so with
+            # max_in_flight_grad_reduces the bound does not hold around this group. Reported once.
+            self._out_of_order_dispatch_logged = True
+            if torch.distributed.get_rank() == 0:
+                logger.warning(
+                    f"grad reduce of a bucket group ({len(self.params)} params) dispatched before "
+                    "its linked predecessor (previous_grad_reduce_bucket_group): no drain for it"
+                )
 
         assert (
             self.grad_reduce_handle is None
@@ -859,6 +873,13 @@ class _ParamAndGradBucketGroup:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
             self._copy_back_extra_main_grads()
             return
+        self._finish_overlapped_grad_sync(force_all_reduce=force_all_reduce)
+
+    def _finish_overlapped_grad_sync(self, force_all_reduce: Optional[bool] = False):
+        """The overlap_grad_reduce part of `finish_grad_sync`: wait on this iteration's
+        collective (once), copy back extra main grads and run the post-reduce hooks. Called
+        directly by a successor's early drain (`previous_grad_reduce_bucket_group`), which must
+        not reset the param all-gather state mid-iteration."""
         if self.grad_reduce_finished:
             return
         # If first batch, start asynchronous communication here. register_grad_ready() launches
