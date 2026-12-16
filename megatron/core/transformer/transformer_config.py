@@ -876,6 +876,13 @@ class TransformerConfig(ModelParallelConfig):
     fp8_dot_product_attention: bool = False
     """When set to True, use the FP8 implementation of Dot Product Attention."""
 
+    fp8_dot_product_attention_skip_window_layers: bool = False
+    """When set to True together with fp8_dot_product_attention, the sliding-window attention
+    layers (see window_size and window_attn_skip_freq) run their core attention outside the FP8
+    autocast, i.e. in the model's high-precision dtype, while the full-attention layers keep the
+    FP8 implementation. For narrow windows the FP8 path's per-call costs (Q/K/V/dO quantization and
+    the GQA dK/dV reduction) dominate the band's work, so the high-precision kernel is faster."""
+
     fp8_multi_head_attention: bool = False
     """When set to True, use the FP8 implementation of Multi Head Attention."""
 
@@ -2645,6 +2652,14 @@ class TransformerConfig(ModelParallelConfig):
                 "gdn_gated_output_norm_fusion is only supported with "
                 "experimental_attention_variant='gdn' "
                 "or deprecated alias experimental_attention_variant='gated_delta_net'."
+            )
+
+        if self.fp8_dot_product_attention_skip_window_layers and not (
+            self.fp8 and self.fp8_dot_product_attention and self.window_size is not None
+        ):
+            raise ValueError(
+                "fp8_dot_product_attention_skip_window_layers requires fp8, "
+                "fp8_dot_product_attention=True and a sliding window (window_size)."
             )
 
         if self.fp8:
