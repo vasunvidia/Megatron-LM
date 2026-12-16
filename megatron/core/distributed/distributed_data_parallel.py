@@ -9,6 +9,7 @@ from typing import Optional
 import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
+from ..num_microbatches_calculator import get_num_microbatches
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
@@ -25,6 +26,8 @@ from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
 
 logger = logging.getLogger(__name__)
+
+_UNSET = object()
 
 
 class _BucketParamReadyCallback:
@@ -559,6 +562,15 @@ class DistributedDataParallel(_BaseDataParallel):
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
 
+        # skip_grad_zero_single_microbatch: while `_overwrite_main_grad` is engaged, the grad
+        # buffers are not zero-filled, so the first write of an iteration into a main_grad must
+        # overwrite it. `_main_grad_written` holds the parameters written in this iteration.
+        self._overwrite_main_grad = False
+        self._main_grad_written = set()
+        self._overwrite_main_grad_saved_attrs = {}
+        self._overwrite_main_grad_config_reason = _UNSET
+        self._overwrite_main_grad_logged_reason = None
+
     def enable_forward_pre_hook(self):
         """
         Enable forward pre-hooks needed for param all-gather overlap with forward compute.
@@ -658,10 +670,29 @@ class DistributedDataParallel(_BaseDataParallel):
                             'unless the gradient has already been accumulated into main_grad '
                             '(i.e. param.grad_added_to_main_grad is True).'
                         )
+                if (
+                    self._overwrite_main_grad
+                    and not self.param_to_bucket_group[param].is_last_microbatch
+                ):
+                    # A backward pass inside no_sync() means several micro-batches in this
+                    # iteration, which the fused overwriting weight-gradient GEMMs cannot handle.
+                    raise RuntimeError(
+                        "skip_grad_zero_single_microbatch: a backward pass ran inside no_sync(), "
+                        "i.e. with more than one micro-batch in this iteration, while the grad "
+                        "buffer is not zero-filled and fused weight gradients overwrite main_grad."
+                    )
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
-                    param.main_grad.add_(param.grad.data)
+                    if self._overwrite_main_grad and param not in self._main_grad_written:
+                        # The grad buffer was not zero-filled: the first write overwrites.
+                        param.main_grad.copy_(param.grad.data)
+                    else:
+                        param.main_grad.add_(param.grad.data)
+                if self._overwrite_main_grad and (
+                    param.grad is not None or param.grad_added_to_main_grad
+                ):
+                    self._main_grad_written.add(param)
                 param.grad = None
 
                 if self.ddp_config.overlap_grad_reduce:
@@ -794,6 +825,19 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        if self._overwrite_main_grad and len(self._main_grad_written) != len(self.params_with_grad):
+            # Without the zero fill, a main_grad nobody wrote still holds an old gradient.
+            names = {param: name for name, param in self.module.named_parameters()}
+            missing = [
+                names.get(param, "?")
+                for param in self.params_with_grad
+                if param not in self._main_grad_written
+            ]
+            raise RuntimeError(
+                "skip_grad_zero_single_microbatch: no gradient was written into the main_grad "
+                f"of {len(missing)} parameter(s) in this iteration, e.g. {missing[:4]}; their "
+                "main_grads hold stale values because the grad buffer is no longer zero-filled."
+            )
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
@@ -818,10 +862,108 @@ class DistributedDataParallel(_BaseDataParallel):
             # to True, and there will be a double-GA.
             for param in self.params_with_grad:
                 param.grad_added_to_main_grad = False
-        for buffer in self.buffers + self.expert_parallel_buffers:
-            buffer.reset()
+        if not self._update_overwrite_main_grad():
+            for buffer in self.buffers + self.expert_parallel_buffers:
+                buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()
+
+    def _overwrite_main_grad_config_unsupported(self) -> Optional[str]:
+        """Why this model's configuration rules out `skip_grad_zero_single_microbatch`."""
+        if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+            return "the grad buffer is reused for the MXFP8 parameter all-gather"
+        if (
+            self.ddp_config.delay_wgrad_compute
+            or getattr(self.config, 'delay_wgrad_compute', False)
+            or getattr(self.config, 'overlap_dispatch_backward_with_experts_wgrad', False)
+        ):
+            return "delayed weight-gradient compute"
+        if getattr(self.config, 'defer_embedding_wgrad_compute', False):
+            return "deferred embedding weight-gradient compute accumulates into main_grad"
+        if getattr(self.config, 'moe_virtual_expert_load_balance', False):
+            return "MoonEP writes expert main_grads itself"
+        if getattr(self.config, 'moe_megakernel_backend', None) is not None:
+            # The MoE megakernel accumulates its weight gradients into main_grad in-kernel.
+            return "the MoE megakernel accumulates into main_grad"
+        if getattr(self.config, 'mtp_loss_early_backward', False):
+            # Each MTP head runs its own backward pass during the forward pass, so the shared
+            # output-layer weight receives several weight gradients per micro-batch.
+            return "the MTP heads run an early backward pass"
+        if getattr(self.config, 'sequence_packing_scheduler', None) is not None:
+            return "the sequence packing scheduler sets the micro-batch count of each iteration"
+        if getattr(self.config, 'dynamic_context_parallel', False) or getattr(
+            self.config, 'hybrid_context_parallel', False
+        ):
+            # TransformerConfig turns the deprecated hybrid_context_parallel into
+            # dynamic_context_parallel.
+            return "dynamic context parallelism runs several backward passes per micro-batch"
+        pp_group = self.pp_group[0] if isinstance(self.pp_group, list) else self.pp_group
+        if pp_group.size() > 1:
+            # Not validated; with grad_sync_func a later stage's only backward runs in no_sync().
+            return "pipeline parallelism"
+        cuda_graph_impl = getattr(self.config, 'cuda_graph_impl', 'none')
+        if cuda_graph_impl not in ('none', 'full_iteration'):
+            return f"cuda_graph_impl={cuda_graph_impl}"
+        if any(buffer.extra_main_grads for buffer in self.buffers + self.expert_parallel_buffers):
+            return "extra FP32 main grads"
+        for param in self.params_with_grad:
+            if getattr(param, 'zero_out_wgrad', False):
+                return "a weight shared through zero_out_wgrad"
+            if getattr(param, 'is_gtp_weight_remat', False):
+                return "GTP weight rematerialization"
+        return None
+
+    def _update_overwrite_main_grad(self) -> bool:
+        """Engage or release `overwrite_main_grad` for the coming iteration.
+
+        Returns True if the grad buffers need no zero fill: main_grads will be overwritten,
+        and the buffers were zero-filled since engaging, so their padding is zero.
+        """
+        self._main_grad_written.clear()
+        enabled = self.ddp_config.skip_grad_zero_single_microbatch
+        was_engaged = self._overwrite_main_grad
+        if not enabled and not was_engaged:
+            return False
+        reason = None
+        if enabled:
+            if self._overwrite_main_grad_config_reason is _UNSET:
+                self._overwrite_main_grad_config_reason = (
+                    self._overwrite_main_grad_config_unsupported()
+                )
+            reason = self._overwrite_main_grad_config_reason
+            if reason is None:
+                try:
+                    num_microbatches = get_num_microbatches()
+                except AttributeError:  # The micro-batch calculator is not initialized.
+                    num_microbatches = None
+                if num_microbatches != 1:
+                    reason = f"{num_microbatches} micro-batches per iteration"
+            if reason is not None and reason != self._overwrite_main_grad_logged_reason:
+                log_single_rank(
+                    logger,
+                    logging.WARNING,
+                    "skip_grad_zero_single_microbatch: the grad buffers stay zero-filled "
+                    f"({reason})",
+                )
+                self._overwrite_main_grad_logged_reason = reason
+
+        engage = enabled and reason is None
+        if engage and not was_engaged:
+            # Transformer Engine and Megatron read this at their fused main_grad writes.
+            for param in self.params_with_grad:
+                self._overwrite_main_grad_saved_attrs[param] = getattr(
+                    param, 'overwrite_main_grad', _UNSET
+                )
+                param.overwrite_main_grad = True
+        elif was_engaged and not engage:
+            for param, value in self._overwrite_main_grad_saved_attrs.items():
+                if value is _UNSET:
+                    del param.overwrite_main_grad
+                else:
+                    param.overwrite_main_grad = value
+            self._overwrite_main_grad_saved_attrs = {}
+        self._overwrite_main_grad = engage
+        return engage and was_engaged
 
     def broadcast_params(self):
         """
