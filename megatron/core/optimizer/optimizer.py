@@ -54,7 +54,8 @@ from ..fp8_utils import (
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
-from . import deferred_step
+from . import clip_grads, deferred_step
+from .bucket_grad_norm import BucketGradNorm, get_bucket_grad_norm
 from .clip_grads import clip_grad_by_total_norm_fp32, count_zeros_fp32, get_grad_norm_fp32
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
@@ -337,6 +338,17 @@ def _clip_optimizer_grads_by_total_norm(
         )
 
 
+def _use_single_launch_l2norm(config: Any) -> bool:
+    """Whether the grad norm uses Transformer Engine's single-launch L2 norm."""
+    return bool(getattr(config, 'use_single_launch_grad_norm', False))
+
+
+def _bucket_grad_norm(optimizer, buffers) -> Optional[BucketGradNorm]:
+    """The per-bucket grad-norm partials of ``optimizer`` (OptimizerConfig.bucket_grad_norm)."""
+    chunk_size = getattr(clip_grads.multi_tensor_applier, 'chunk_size', 2048 * 32)
+    return get_bucket_grad_norm(optimizer, buffers, chunk_size)
+
+
 class MegatronOptimizer(ABC):
     """
     Base class for all Megatron optimizers.
@@ -553,11 +565,16 @@ class MegatronOptimizer(ABC):
         indexer_grads = self._filter_grads_for_norm(indexer_params)
         non_indexer_grads = self._filter_grads_for_norm(non_indexer_params)
         grad_stats_parallel_group = self.get_grad_stats_parallel_group()
+        use_single_launch_l2norm = _use_single_launch_l2norm(self.config)
         indexer_grad_norm = get_grad_norm_fp32(
-            indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
+            indexer_grads,
+            grad_stats_parallel_group=grad_stats_parallel_group,
+            use_single_launch_l2norm=use_single_launch_l2norm,
         )
         non_indexer_grad_norm = get_grad_norm_fp32(
-            non_indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
+            non_indexer_grads,
+            grad_stats_parallel_group=grad_stats_parallel_group,
+            use_single_launch_l2norm=use_single_launch_l2norm,
         )
         return indexer_grad_norm, non_indexer_grad_norm
 
@@ -600,7 +617,10 @@ class MegatronOptimizer(ABC):
         """Return the gradient norm as a float or a single-element device tensor."""
         grads_for_norm = self.get_grads_for_grad_norm()
         total_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+            grads_for_norm,
+            grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+            use_single_launch_l2norm=_use_single_launch_l2norm(self.config),
+            bucket_grad_norm=_bucket_grad_norm(self, getattr(self, 'buffers', [])),
         )
         return total_norm
 
@@ -612,7 +632,9 @@ class MegatronOptimizer(ABC):
             if self.has_grad_norm_group(grad_norm_group):
                 grouped_grads = self.get_grads_for_grad_norm(grad_norm_group)
                 group_grad_norm = get_grad_norm_fp32(
-                    grouped_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                    grouped_grads,
+                    grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                    use_single_launch_l2norm=_use_single_launch_l2norm(self.config),
                 )
                 self.grad_norms_by_group[grad_norm_group] = group_grad_norm
         return self.grad_norms_by_group
@@ -2300,10 +2322,15 @@ class ChainedOptimizer(MegatronOptimizer):
             return self.chained_optimizers[0].get_grad_norm()
         if self.grads_states_parallel_group_is_shared():
             grads_for_norm = []
+            buffers = []
             for optimizer in self.chained_optimizers:
                 grads_for_norm += optimizer.get_grads_for_grad_norm()
+                buffers += getattr(optimizer, 'buffers', [])
             grad_norm = get_grad_norm_fp32(
-                grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                grads_for_norm,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                use_single_launch_l2norm=_use_single_launch_l2norm(self.config),
+                bucket_grad_norm=_bucket_grad_norm(self, buffers),
             )
         else:
             grad_norms = [
@@ -2335,11 +2362,16 @@ class ChainedOptimizer(MegatronOptimizer):
                 )
                 indexer_grads += optimizer._filter_grads_for_norm(child_indexer_params)
                 non_indexer_grads += optimizer._filter_grads_for_norm(child_non_indexer_params)
+            use_single_launch_l2norm = _use_single_launch_l2norm(self.config)
             indexer_grad_norm = get_grad_norm_fp32(
-                indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                indexer_grads,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                use_single_launch_l2norm=use_single_launch_l2norm,
             )
             non_indexer_grad_norm = get_grad_norm_fp32(
-                non_indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                non_indexer_grads,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                use_single_launch_l2norm=use_single_launch_l2norm,
             )
         else:
             indexer_norm_sq = 0.0
@@ -2407,7 +2439,9 @@ class ChainedOptimizer(MegatronOptimizer):
             for optimizer in self.chained_optimizers:
                 grouped_grads += optimizer.get_grads_for_grad_norm(grad_norm_group)
             return get_grad_norm_fp32(
-                grouped_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                grouped_grads,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                use_single_launch_l2norm=_use_single_launch_l2norm(self.config),
             )
         else:
             group_norms = []
@@ -2416,6 +2450,7 @@ class ChainedOptimizer(MegatronOptimizer):
                 norm = get_grad_norm_fp32(
                     grouped_grads,
                     grad_stats_parallel_group=optimizer.get_grad_stats_parallel_group(),
+                    use_single_launch_l2norm=_use_single_launch_l2norm(optimizer.config),
                 )
                 group_norms.append(norm if norm else 0.0)
             return math.sqrt(sum([x**2 for x in group_norms]))

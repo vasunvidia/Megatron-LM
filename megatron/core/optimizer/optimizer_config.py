@@ -632,6 +632,28 @@ class OptimizerConfig:
     dsa_indexer_clip_grad.
     """
 
+    use_single_launch_grad_norm: bool = False
+    """If true, the L2 gradient norm is computed with Transformer Engine's
+    multi_tensor_l2norm_single_launch instead of multi_tensor_l2norm. The result is bitwise
+    identical (same per-chunk partial sums, added in the same order), but the norm runs as one
+    kernel per 128 gradient tensors instead of one per 320 chunks of 64K elements, which is several
+    times faster for large models. Requires a Transformer Engine build that provides the op.
+    """
+
+    bucket_grad_norm: bool = False
+    """If true, the L2 grad norm is computed from partial sums taken per DDP bucket as soon as the
+    bucket's grad reduce-scatter has finished (in DDP finish_grad_sync, while later
+    reduce-scatters are still in flight, and inside a full-iteration CUDA graph), so the norm
+    itself only adds the stored partials. Bitwise identical to multi_tensor_l2norm(_single_launch):
+    every partial is a block sum of the single-launch L2 norm over the whole gradient list, stored
+    at the slot that norm gives it and added in its order (see optimizer/bucket_grad_norm.py).
+    Applies when every norm gradient is a view into a reduced bucket shard (e.g.
+    use_flat_bucket_adam); otherwise, or when the gradients were zero-filled or scaled after their
+    reduce, the norm is computed from the gradients as before. Not supported with tensor or
+    pipeline parallelism. Requires Transformer Engine with
+    multi_tensor_l2norm_single_launch_slots/_partials/_finalize.
+    """
+
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""
 

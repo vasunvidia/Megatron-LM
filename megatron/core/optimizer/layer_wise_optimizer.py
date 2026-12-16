@@ -33,6 +33,7 @@ from .optimizer import (
     FP32Optimizer,
     MegatronOptimizer,
     _get_param_grad_norm_group,
+    _use_single_launch_l2norm,
     _validate_grad_norm_group,
 )
 from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
@@ -1309,7 +1310,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm()
         grad_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.grad_stats_parallel_group
+            grads_for_norm,
+            grad_stats_parallel_group=self.grad_stats_parallel_group,
+            use_single_launch_l2norm=_use_single_launch_l2norm(self.config),
         )
         return grad_norm
 
@@ -1346,7 +1349,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm(grad_norm_group)
         grad_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.grad_stats_parallel_group
+            grads_for_norm,
+            grad_stats_parallel_group=self.grad_stats_parallel_group,
+            use_single_launch_l2norm=_use_single_launch_l2norm(self.config),
         )
         return grad_norm
 

@@ -46,6 +46,11 @@ except ImportError:
         multi_tensor_scale_impl = local_multi_tensor_scale
         multi_tensor_scale_tensor_impl = None
 
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_l2norm_single_launch
+except ImportError:
+    multi_tensor_l2norm_single_launch = None
+
 
 from ..tensor_parallel import (
     gtp_local_pad_zero_count,
@@ -60,6 +65,8 @@ def get_grad_norm_fp32(
     grads_for_norm: Union[List[torch.Tensor], torch.Tensor],
     norm_type: Union[int, float] = 2,
     grad_stats_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    use_single_launch_l2norm: bool = False,
+    bucket_grad_norm=None,
 ) -> Union[float, torch.Tensor]:
     """Calculate the p-norm of gradients in FP32 precision.
 
@@ -76,6 +83,12 @@ def get_grad_norm_fp32(
             'inf' for infinity norm. Defaults to 2.
         grad_stats_parallel_group (ProcessGroup, optional): The process group
             used for reducing gradient statistics (e.g., norms and zero counts).
+        use_single_launch_l2norm (bool): For the L2 norm, use Transformer Engine's
+            multi_tensor_l2norm_single_launch, which returns the same bits as
+            multi_tensor_l2norm with far fewer kernel launches. Defaults to False.
+        bucket_grad_norm (BucketGradNorm, optional): For the L2 norm, take the norm from the
+            block sums stored per bucket as each grad reduce finished, when they hold the norm
+            of these grads (bitwise equal); see OptimizerConfig.bucket_grad_norm.
 
     Returns:
         The total norm as a Python float or a single-element device tensor.
@@ -112,13 +125,27 @@ def get_grad_norm_fp32(
         total_norm = torch.zeros(1, dtype=torch.float, device='cuda')
         if not grads_for_norm:
             pass
+        elif norm_type == 2.0 and (
+            bucket_grad_norm is not None
+            and (grad_norm := bucket_grad_norm.try_norm(grads_for_norm)) is not None
+        ):
+            total_norm = grad_norm**norm_type
         elif norm_type == 2.0:
             dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
+            if use_single_launch_l2norm:
+                if multi_tensor_l2norm_single_launch is None:
+                    raise RuntimeError(
+                        "use_single_launch_grad_norm requires Transformer Engine with "
+                        "multi_tensor_l2norm_single_launch."
+                    )
+                l2_norm_fn = multi_tensor_l2norm_single_launch
+            else:
+                l2_norm_fn = l2_norm_impl
             # Use apex's multi-tensor applier for efficiency reasons.
             # Multi-tensor applier takes a function and a list of list
             # and performs the operation on that list all in one kernel.
             grad_norm, _ = multi_tensor_applier(
-                l2_norm_impl, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
+                l2_norm_fn, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
             )
             # Since we will be summing across data parallel groups,
             # we need the pow(norm-type).
