@@ -245,6 +245,13 @@ class StaticBufferLoader:
         return StaticBufferLoader.static_buffers[stage][microbatch].copy()
 
 
+def _deferred_optimizer_step():
+    """The deferred_step module, imported lazily (the optimizer imports this module)."""
+    from megatron.core.optimizer import deferred_step
+
+    return deferred_step
+
+
 class FullCudaGraphWrapper:
     """Wrapper class to enable FullIterationCUDAgraph."""
 
@@ -314,6 +321,10 @@ class FullCudaGraphWrapper:
         kwargs['data_iterator'] = data_list
 
         training_str = 'training' if training else 'validation'
+        deferred_step = _deferred_optimizer_step()
+        if not training:
+            # Evaluation reads the params: apply a deferred optimizer update first.
+            deferred_step.flush_all()
         curr_iteration = self.curr_iter(training_str)
         if curr_iteration == self.cuda_graph_warmup_steps:
             logger.info(f'Capture CUDA graph for {training_str}!!!')
@@ -332,6 +343,8 @@ class FullCudaGraphWrapper:
             if cudagraph_needs_generator_registration():
                 for _, state in get_all_rng_states().items():
                     FullCudaGraphWrapper.cuda_graph[training_str].register_generator_state(state)
+            if training:
+                deferred_step.prepare_capture()
             torch.cuda.synchronize()
             capture_stream = get_shared_capture_stream()
             symmetric_wgrad_pool.reset_completed_reuse_events()
@@ -349,6 +362,10 @@ class FullCudaGraphWrapper:
             ):
                 # Must precede all other captured work; see the helper's docstring.
                 prime_cuda_rng_states_for_graph_capture()
+                if training:
+                    # The deferred optimizer step of the previous iteration
+                    # (OptimizerConfig.flat_adam_deferred_in_graph) is the graph's prologue.
+                    deferred_step.capture_prologue(FullCudaGraphWrapper.cuda_graph[training_str])
                 FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
                     *args, **kwargs
                 )
@@ -356,6 +373,8 @@ class FullCudaGraphWrapper:
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
+            if training:
+                deferred_step.run_eager_prologue()
             # Keep autograd nodes retained during warmup on the eventual capture stream.
             # Leaves receiving None gradients can bypass PyTorch's stale-stream override.
             caller_stream = torch.cuda.current_stream()
@@ -367,6 +386,8 @@ class FullCudaGraphWrapper:
                 )
             caller_stream.wait_stream(warmup_stream)
         else:
+            if training:
+                deferred_step.before_replay(FullCudaGraphWrapper.cuda_graph[training_str])
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
         self.next_iter(training_str)
         # Validate before returning to the training loop's rerun/update decision.

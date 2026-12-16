@@ -54,6 +54,7 @@ from ..fp8_utils import (
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
+from . import deferred_step
 from .clip_grads import clip_grad_by_total_norm_fp32, count_zeros_fp32, get_grad_norm_fp32
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
@@ -348,6 +349,22 @@ class MegatronOptimizer(ABC):
         config (OptimizerConfig): The optimizer configuration.
         init_state_fn (Callable, optional): Function to initialize optimizer state.
     """
+
+    # OptimizerConfig.flat_adam_deferred_in_graph (see deferred_step.py): an update snapshotted
+    # by step() and not applied yet; set while the deferred update executes; the optimizer whose
+    # step() snapshotted this one's update; the device grad norm step() returns.
+    _deferred_step_pending = False
+    _executing_deferred_step = False
+    _deferred_step_owner = None
+    _deferred_grad_norm = None
+
+    def flush_deferred_step(self) -> None:
+        """Apply a pending deferred update now, eagerly (flat_adam_deferred_in_graph).
+
+        No-op without a pending update. Called before anything reads or writes the params, the
+        optimizer state or the grad buffers outside the training forward_backward.
+        """
+        deferred_step.flush(self)
 
     def __init__(
         self,
@@ -1125,6 +1142,9 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
 
     @torch.no_grad()
     def step(self):
+        if deferred_step.is_enabled(self):
+            # Host part only; the update runs at the start of the next forward_backward.
+            return deferred_step.defer_step(self, 0)
         timers = self.config.timers
         self.grad_norms_by_group = {}
 
@@ -2417,6 +2437,9 @@ class ChainedOptimizer(MegatronOptimizer):
         Parameters in a registered grad_norm_group are excluded from the main gradient
         norm and clipped independently using their group norm.
         """
+        if deferred_step.is_enabled(self):
+            # Host part only; the update runs at the start of the next forward_backward.
+            return deferred_step.defer_step(self, None)
         self.grad_norms_by_group = {}
         found_inf_flag = self.prepare_grads()
         if found_inf_flag:

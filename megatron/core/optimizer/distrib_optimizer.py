@@ -41,6 +41,15 @@ try:
 except ImportError:
     multi_tensor_adam_flat = None
 
+try:
+    from transformer_engine.pytorch.optimizers import (
+        multi_tensor_adam_flat_capturable,
+        multi_tensor_adam_flat_hparams,
+    )
+except ImportError:
+    multi_tensor_adam_flat_capturable = None
+    multi_tensor_adam_flat_hparams = None
+
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 
 from .. import tensor_parallel
@@ -76,7 +85,7 @@ from ..transformer.fsdp_dtensor_checkpoint import (
     rename_pp_layer_keys,
 )
 from ..transformer.module import MegatronModule, param_is_not_shared
-from . import rounding
+from . import deferred_step, rounding
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
@@ -213,6 +222,8 @@ class _FlatAdamBucket:
     segments: torch.Tensor
     # (optimizer main param, start, end) of every segment.
     main_params: List[Tuple[torch.Tensor, int, int]]
+    # The DDP bucket (_ParamAndGradBucket) this shard belongs to.
+    bucket: Any = None
 
 
 class DistributedOptimizer(MixedPrecisionOptimizer):
@@ -1065,6 +1076,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             [entry[:3] for entry in entries], dtype=torch.int64, device=device
                         ),
                         main_params=[(entry[3], entry[0], entry[1]) for entry in entries],
+                        bucket=bucket,
                     )
                     self._flat_adam_buckets.append(flat_bucket)
                     for start, end, _, main_param in entries:
@@ -1073,6 +1085,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self._flat_adam_grad_scale = None
         self._flat_adam_clipped = False
         self._bind_flat_bucket_adam_state()
+        if self.config.flat_adam_deferred_in_graph:
+            self._init_flat_adam_deferred()
         log_single_rank(
             logger,
             logging.INFO,
@@ -1080,6 +1094,94 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             f"{sum(b.main_param.numel() for b in self._flat_adam_buckets)} elements, "
             f"{len(self._flat_adam_grads)} main params",
         )
+
+    def _init_flat_adam_deferred(self):
+        """Device hyperparameter table of the deferred (in-graph) flat Adam update.
+
+        OptimizerConfig.flat_adam_deferred_in_graph (see deferred_step.py): step() writes the
+        hyperparameters of the update into ``_flat_adam_hparams`` and the update itself, which
+        reads them on the device, runs later (captured in the training CUDA graph). After the
+        update the table is reset to the no-op values, under which the kernel leaves params and
+        moments bitwise unchanged (lr 0, betas 1, no bias correction, no weight decay, eps 1).
+        """
+        unsupported = {
+            "Transformer Engine multi_tensor_adam_flat_capturable is not available": (
+                multi_tensor_adam_flat_capturable is None
+            ),
+            "embedding_min_norm (its post-step all-reduces would run in the graph prologue)": (
+                self.config.embedding_min_norm is not None
+            ),
+        }
+        enabled = [name for name, value in unsupported.items() if value]
+        if enabled:
+            raise NotImplementedError(
+                f"flat_adam_deferred_in_graph: unsupported: {', '.join(enabled)}."
+            )
+        if self.config.flat_adam_in_graph_first_needed_order:
+            unsupported = {
+                "overlap_param_gather=False (no forward pre-hooks wait on the all-gathers)": (
+                    not self.ddp_config.overlap_param_gather
+                ),
+                "align_param_gather (the schedule dispatches the all-gathers)": (
+                    self.ddp_config.align_param_gather
+                ),
+            }
+            enabled = [name for name, value in unsupported.items() if value]
+            if enabled:
+                raise NotImplementedError(
+                    f"flat_adam_in_graph_first_needed_order: unsupported: {', '.join(enabled)}."
+                )
+        # (bucket group, flat bucket shards) in first-needed order; see _first_needed_schedule.
+        self._flat_adam_first_needed = None
+        # Set by deferred_step while it runs the update as the prologue of a training
+        # forward_backward: dispatch each bucket group's param all-gather after its Adam.
+        self._flat_adam_dispatch_param_gather = False
+        self._flat_adam_first_needed_logged = 0
+        num_groups = len(self.optimizer.param_groups)
+        device = torch.cuda.current_device()
+        noop = multi_tensor_adam_flat_hparams(
+            lr=[0.0] * num_groups,
+            beta1=[1.0] * num_groups,
+            beta2=[1.0] * num_groups,
+            epsilon=[1.0] * num_groups,
+            weight_decay=[0.0] * num_groups,
+            step=[1] * num_groups,
+            bias_correction=[0] * num_groups,
+        )
+        self._flat_adam_hparams_noop = noop.to(device)
+        self._flat_adam_hparams = self._flat_adam_hparams_noop.clone()
+        # A pending update must read the grads before any zero fill of the grad buffers.
+        for buffer in self.buffers:
+            if deferred_step.on_grad_buffer_reset not in buffer.pre_reset_hooks:
+                buffer.pre_reset_hooks = tuple(buffer.pre_reset_hooks) + (
+                    deferred_step.on_grad_buffer_reset,
+                )
+
+    @torch.no_grad()
+    def _snapshot_flat_adam_hparams(self):
+        """Host part of a deferred flat Adam step: advance the step counters and write this
+        step's hyperparameters into the device table (values as multi_tensor_adam_flat computes
+        them, so the deferred update is bitwise equal to the eager one)."""
+        if self._flat_adam_state_dirty:
+            self._bind_flat_bucket_adam_state()
+        # Advance the step counters exactly as FusedAdam.step() (also for empty groups).
+        for group in self.optimizer.param_groups:
+            if "step" in group:
+                group["step"] += 1
+            else:
+                group["step"] = 1
+        groups = self.optimizer.param_groups
+        table = multi_tensor_adam_flat_hparams(
+            lr=[group["lr"] for group in groups],
+            beta1=[group["betas"][0] for group in groups],
+            beta2=[group["betas"][1] for group in groups],
+            epsilon=[group["eps"] for group in groups],
+            weight_decay=[group["weight_decay"] for group in groups],
+            step=[group["step"] for group in groups],
+            bias_correction=[1 if group["bias_correction"] else 0 for group in groups],
+        )
+        # Pageable source: staged by the copy itself, no host-device synchronization.
+        self._flat_adam_hparams.copy_(table, non_blocking=True)
 
     def _bind_flat_bucket_adam_state(self):
         """Make every main param and its Adam moments views into the flat shard buffers.
@@ -1123,6 +1225,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 "DistributedOptimizer._clip_grads_by_total_norm before the step."
             )
         self._flat_adam_clipped = False
+        if self.config.flat_adam_deferred_in_graph:
+            return self._step_with_flat_bucket_adam_deferred()
         if self._flat_adam_state_dirty:
             self._bind_flat_bucket_adam_state()
         # Advance the step counters exactly as FusedAdam.step() (also for empty groups).
@@ -1161,6 +1265,132 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self._post_optimizer_step()
         self._copy_embedding_min_norm_main_params_to_param_buffer()
         return True
+
+    @torch.no_grad()
+    def _step_with_flat_bucket_adam_deferred(self) -> bool:
+        """Device part of a deferred flat Adam step (eager, or captured in the training graph).
+
+        Reads the hyperparameters snapshotted by _snapshot_flat_adam_hparams from the device
+        table, then resets the table to the no-op values, so that a second run (a replay without
+        a new step()) changes nothing.
+        """
+        if self._flat_adam_state_dirty:
+            raise RuntimeError(
+                "flat_adam_deferred_in_graph: the optimizer state was replaced after step() "
+                "snapshotted the update (flush the pending update before loading state)."
+            )
+        grad_scale, self._flat_adam_grad_scale = self._flat_adam_grad_scale, None
+
+        def adam(flat_bucket):
+            multi_tensor_adam_flat_capturable(
+                flat_bucket.grad,
+                flat_bucket.param,
+                flat_bucket.main_param,
+                flat_bucket.exp_avg,
+                flat_bucket.exp_avg_sq,
+                flat_bucket.segments,
+                grad_scale,
+                self._flat_adam_hparams,
+                self.optimizer.adam_w_mode,
+            )
+
+        if self.config.flat_adam_in_graph_first_needed_order:
+            dispatch = self._flat_adam_dispatch_param_gather and self._forward_pre_hooks_enabled()
+            schedule = self._first_needed_schedule()
+            for bucket_group, flat_buckets in schedule:
+                for flat_bucket in flat_buckets:
+                    adam(flat_bucket)
+                # Collective: every rank dispatches every group, in the same order (also a
+                # rank without a shard in the group). The NCCL stream waits for the Adam above.
+                if (
+                    dispatch
+                    and bucket_group is not None
+                    and not bucket_group.param_gather_dispatched
+                ):
+                    bucket_group.start_param_sync()
+                    bucket_group.param_gather_dispatched_ahead = True
+            if dispatch:
+                self._log_first_needed_schedule(schedule)
+        else:
+            for flat_bucket in self._flat_adam_buckets:
+                adam(flat_bucket)
+        self._flat_adam_hparams.copy_(self._flat_adam_hparams_noop)
+        # embedding_min_norm is rejected with the deferred step; the base hook is a no-op.
+        self._post_optimizer_step()
+        return True
+
+    def _forward_pre_hooks_enabled(self) -> bool:
+        """Whether DDP's forward pre-hooks will wait on (and so own) the param all-gathers."""
+        return all(
+            getattr(model_chunk, "use_forward_hook", False)
+            and bool(model_chunk.remove_forward_pre_hook_handles)
+            for model_chunk in self.model_chunks
+        )
+
+    def _first_needed_schedule(self) -> list:
+        """(bucket group, this rank's flat bucket shards in it) for every bucket group of this
+        optimizer, in the order the forward pass needs them (flat_adam_in_graph_first_needed_order).
+
+        Shards whose bucket is in no bucket group come first, with bucket group None.
+        """
+        if self._flat_adam_first_needed is None:
+            own_buckets = {id(bucket) for buffer in self.buffers for bucket in buffer.buckets}
+            shards_of = {}
+            for flat_bucket in self._flat_adam_buckets:
+                shards_of.setdefault(id(flat_bucket.bucket), []).append(flat_bucket)
+            schedule, placed = [], set()
+            for model_chunk in self.model_chunks:
+                for bucket_group in model_chunk.bucket_groups_in_forward_order():
+                    if not any(id(bucket) in own_buckets for bucket in bucket_group.buckets):
+                        continue
+                    shards = []
+                    for bucket in bucket_group.buckets:
+                        assert id(bucket) in own_buckets, "bucket group spans two optimizers"
+                        shards += shards_of.get(id(bucket), [])
+                        placed.add(id(bucket))
+                    schedule.append((bucket_group, shards))
+            unplaced = [b for b in self._flat_adam_buckets if id(b.bucket) not in placed]
+            if unplaced:
+                schedule.insert(0, (None, unplaced))
+            self._flat_adam_first_needed = schedule
+        return self._flat_adam_first_needed
+
+    def _log_first_needed_schedule(self, schedule) -> None:
+        """Log the order of the first three dispatches, and whether the previous forward pass
+        waited on the bucket groups in that order (DDP param_gather_need_order)."""
+        if self._flat_adam_first_needed_logged >= 3:
+            return
+        self._flat_adam_first_needed_logged += 1
+        record = self._flat_adam_first_needed_logged < 3
+        labels = {}
+        for gbuf_index, buffer in enumerate(self.buffers):
+            for bucket in buffer.buckets:
+                labels[id(bucket)] = f"{gbuf_index}.{bucket.bucket_id}"
+
+        def label(bucket_group):
+            if bucket_group is None:
+                return "-"
+            return "+".join(labels[id(bucket)] for bucket in bucket_group.buckets)
+
+        order = [label(bucket_group) for bucket_group, _ in schedule]
+        observed = []
+        for model_chunk in self.model_chunks:
+            if model_chunk.param_gather_need_order is not None:
+                observed += [
+                    label(g) for g in model_chunk.param_gather_need_order if label(g) in order
+                ]
+            model_chunk.param_gather_need_order = [] if record else None
+        check = "not observed yet"
+        if observed:
+            check = "matches" if observed == order else f"DIFFERS: {' '.join(observed)}"
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"flat_adam_in_graph_first_needed_order: call {self._flat_adam_first_needed_logged}: "
+            f"Adam + param all-gather of {len(schedule)} bucket groups (buffer.bucket) in "
+            f"first-needed order: {' '.join(order)}; forward need order of the previous "
+            f"call: {check}",
+        )
 
     @torch.no_grad()
     def _copy_embedding_min_norm_main_params_to_param_buffer(self):
@@ -1373,6 +1603,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         optimizer state (e.g., exp_avg, exp_avg_sq) are stored in a separate
         checkpoint file by calling 'save_parameter_state()'.
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         inner_state_dict = self.optimizer.state_dict()
         state_dict = {}
 
@@ -1451,6 +1683,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         - state_order : The index of a parameter within the shared parameter
             list.
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         # The inner optimizer's state is replaced below; with use_flat_bucket_adam it is copied
         # back into the flat shard buffers before the next step.
         self._flat_adam_state_dirty = True
@@ -1801,6 +2035,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         follows the internal structure of the Distributed Optimizer buckets)
         as opposed to model-centric (typical structure of PyT optimizers)
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         state = {
             "per_bucket_numel": self.per_bucket_numel,
             "per_bucket_numel_unpadded": self.per_bucket_numel_unpadded,
@@ -1860,6 +2096,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             dict or None: optimizer state dict on DP rank 0, or all ranks if return_on_all_ranks.
                 Returns None on non-zero DP ranks when return_on_all_ranks=False.
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         # Data parallelism variables.
         if use_gloo_comm:
             data_parallel_group = self.data_parallel_group_gloo
@@ -1985,6 +2223,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to save parameter state to.
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
 
         state_dict = self.get_parameter_state_dp_zero()
         if self.data_parallel_group.rank() == 0:
@@ -2075,6 +2315,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         Regular state dict parameters are saved on DP rank 0 and loaded on all ranks.
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         if sharding_type is not None:
             log_single_rank(
                 logger,
@@ -3229,6 +3471,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to load parameter state from.
         """
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         if self.is_stub_optimizer:
             return
         state_dict = None
@@ -3671,6 +3915,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
         """Stage FP32 master shards into DDP param buffers before explicit param sync."""
+        # A deferred update (flat_adam_deferred_in_graph) must be applied first.
+        self.flush_deferred_step()
         if self.is_stub_optimizer:
             return
         if not (self.config.reuse_grad_buf_for_mxfp8_param_ag and self.config.overlap_param_gather):

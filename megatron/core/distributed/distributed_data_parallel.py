@@ -550,6 +550,11 @@ class DistributedDataParallel(_BaseDataParallel):
         # without use_distributed_optimizer.
         self.use_forward_hook = self.ddp_config.overlap_param_gather
         self.remove_forward_pre_hook_handles = {}
+        # See bucket_groups_in_forward_order().
+        self._bucket_groups_in_forward_order = None
+        # When a list: the bucket groups whose all-gather was dispatched ahead of the forward pass,
+        # in the order the forward pre-hooks first waited on them (recorded for a check).
+        self.param_gather_need_order = None
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
@@ -613,6 +618,13 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def _finish_param_sync_for_bucket_group(self, bucket_group):
         """Drain one bucket group's param all-gather and run its post-all-gather processing."""
+        need_order = getattr(self, 'param_gather_need_order', None)
+        if (
+            need_order is not None
+            and getattr(bucket_group, 'param_gather_dispatched_ahead', False)
+            and all(group is not bucket_group for group in need_order)
+        ):
+            need_order.append(bucket_group)
         # If aligning param all-gather across pipeline stages, all-gather is dispatched
         # by start_param_sync calls in core/pipeline_parallelism/schedules.py.
         # If overlapping param all-gather with optimizer step, then all-gather has
@@ -718,6 +730,33 @@ class DistributedDataParallel(_BaseDataParallel):
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             self._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
 
+    def bucket_groups_in_forward_order(self) -> list:
+        """Bucket groups (dense and expert-parallel) in the order the forward pass needs them.
+
+        The order in which the forward pre-hooks first reach each bucket group when the modules
+        run in registration order (``self.module.modules()``): within a buffer, the order the
+        all-gather chain (``next_param_gather_bucket_group``) assumes; across buffers, interleaved
+        as the layers use them. Groups that no module reaches come last. A function of the model
+        structure only, so identical on every rank.
+        """
+        if getattr(self, '_bucket_groups_in_forward_order', None) is None:
+            order, seen = [], set()
+
+            def add(bucket_group):
+                if id(bucket_group) not in seen:
+                    seen.add(id(bucket_group))
+                    order.append(bucket_group)
+
+            for module in self.module.modules():
+                for param in module.parameters(recurse=False):
+                    if param in self.param_to_bucket_group:
+                        add(self.param_to_bucket_group[param])
+            for bucket_groups in (self.bucket_groups, self.expert_parallel_bucket_groups):
+                for bucket_group in reversed(bucket_groups):
+                    add(bucket_group)
+            self._bucket_groups_in_forward_order = order
+        return self._bucket_groups_in_forward_order
+
     def reset_param_sync_dispatch_state(self):
         """Mark DDP param all-gathers as not dispatched for the next forward pre-hook."""
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
@@ -730,6 +769,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 "parameter all-gather is still in flight."
             )
             bucket_group.param_gather_dispatched = False
+            bucket_group.param_gather_dispatched_ahead = False
 
     @_otel_trace_fn('communication', 'megatron.grad_sync.start')
     def start_grad_sync(self, *unused):
