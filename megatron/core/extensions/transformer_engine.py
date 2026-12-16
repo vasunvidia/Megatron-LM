@@ -1838,6 +1838,17 @@ class TELinear(te.pytorch.Linear):
             super().backward_dw()
 
 
+def _te_layernorm_linear_supports_return_input() -> bool:
+    """Whether TE's LayerNormLinear can return its input (return_layernorm_input)."""
+    if not HAVE_TE:
+        return False
+    try:
+        params = inspect.signature(te.pytorch.LayerNormLinear.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+    return "return_layernorm_input" in params
+
+
 class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
     """Wrapper for the Transformer-Engine's `LayerNormLinear` layer
     that combines layernorm and linear layers."""
@@ -1900,6 +1911,9 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         extra_kwargs = _get_extra_te_kwargs(config)
         self.tp_size = get_pg_size(tp_group)
         self.tp_rank = get_pg_rank(tp_group)
+        # Residual input capture (see enable_residual_input_capture)
+        self._capture_residual_input = False
+        self._captured_residual_input = None
 
         if self.config.delay_wgrad_compute:
             if is_te_min_version("2.3.0"):
@@ -2060,13 +2074,30 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         # TE LayerNormLinear requires its input dtype to match its BF16/FP16 parameters outside
         # torch.autocast. Tensor.to() is out-of-place, so this only narrows the local norm/linear
         # input; the residual tensor retained by TransformerLayer remains FP32.
+        x_in = x
         if x.dtype != self.layer_norm_weight.dtype:
             x = x.to(self.layer_norm_weight.dtype)
+
+        capture = (
+            self._capture_residual_input
+            and x is x_in
+            and torch.is_grad_enabled()
+            and x.requires_grad
+        )
+        if self._capture_residual_input:
+            self.return_layernorm_input = capture
+            self._captured_residual_input = None
 
         with quant_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
 
         self.is_first_microbatch = False
+
+        if capture:
+            # TE appends the input (an autograd alias of it) to the outputs
+            *outs, residual = out
+            out = tuple(outs) if len(outs) > 1 else outs[0]
+            self._captured_residual_input = (x_in, residual)
 
         # TE only returns a tuple when return_bias is True, otherwise
         # it returns a single Tensor, we always want to return two
@@ -2074,6 +2105,26 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         if self.te_return_bias:
             return out
         return out, None
+
+    def enable_residual_input_capture(self) -> bool:
+        """Make each training forward also capture the input as a residual for the caller.
+
+        The forward still returns ``(output, bias)``; ``pop_residual_input`` then hands out
+        ``(input, alias)``, where ``alias`` is the input returned by TE's LayerNormLinear
+        (``return_layernorm_input``): using it in place of the input for a residual connection
+        sends the residual gradient into this module's backward, which accumulates it in the
+        layernorm backward kernel instead of a separate addition. Returns False (and stays off)
+        when the installed TE does not support it.
+        """
+        if not _te_layernorm_linear_supports_return_input():
+            return False
+        self._capture_residual_input = True
+        return True
+
+    def pop_residual_input(self):
+        """``(input, alias)`` captured by the last training forward, or None; clears it."""
+        captured, self._captured_residual_input = self._captured_residual_input, None
+        return captured
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Sharding along axis 0, bias sharded"""

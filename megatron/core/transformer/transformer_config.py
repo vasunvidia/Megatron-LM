@@ -693,6 +693,32 @@ class TransformerConfig(ModelParallelConfig):
     fused_residual_rmsnorm: bool = False
     """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
 
+    fused_residual_input_layernorm: bool = False
+    """If True, a transformer layer whose input layernorm is fused into the self-attention's
+    linear_qkv (TE LayerNormLinear) takes the self-attention residual from that module
+    (LayerNormLinear(return_layernorm_input=True)), so the residual gradient is accumulated by
+    the layernorm backward (TE rmsnorm_bwd_add) instead of a separate addition of the two input
+    gradients. The forward is unchanged. With TE's single-sweep RMSNorm backward
+    (NVTE_RMSNORM_BWD_SINGLE_SWEEP=1) the gradients are bitwise those of the separate addition.
+    The counterpart of fused_residual_rmsnorm for the layernorm fused into linear_qkv."""
+
+    fused_pre_mlp_norm_proj_grad: bool = False
+    """If True (with fused_residual_rmsnorm, an MXFP8 recipe and Transformer Engine's
+    rmsnorm_bwd_fused), the pre-MLP RMSNorm backward also writes its input gradient quantized
+    to MXFP8 with the self-attention linear_proj's grad-output quantizer, and the attention
+    bias-dropout-add backward hands that tensor to linear_proj, which then skips its own
+    quantization of the gradient. Needs linear_proj without bias, no dropout, no tensor-parallel
+    communication overlap or sequence-parallel gather of the gradient; otherwise the BF16 path
+    runs. Bitwise the unfused gradients with TE's single-sweep RMSNorm backward
+    (NVTE_RMSNORM_BWD_SINGLE_SWEEP=1)."""
+
+    fused_pre_mlp_norm_router_grad: bool = False
+    """If True (with fused_residual_rmsnorm, a MoE layer and Transformer Engine's
+    rmsnorm_bwd_fused), the MoE router gets its own output of the pre-MLP RMSNorm, so the router's
+    and the experts' input gradients reach the norm backward separately and are summed inside
+    its kernel instead of by a separate addition. Bitwise the unfused gradients with TE's
+    single-sweep RMSNorm backward (NVTE_RMSNORM_BWD_SINGLE_SWEEP=1)."""
+
     use_transformer_engine_op_fuser: bool = False
     """If True, submodules may use Transformer Engine's operation fuser
     API to enable advanced fusions."""
@@ -4507,6 +4533,14 @@ class TransformerConfig(ModelParallelConfig):
                     "If you use bias in MLP FC1, we recommend setting bias_activation_fusion "
                     "to True and use_te_activation_func to False."
                 )
+
+        if (
+            self.fused_pre_mlp_norm_proj_grad or self.fused_pre_mlp_norm_router_grad
+        ) and not self.fused_residual_rmsnorm:
+            raise ValueError(
+                "fused_pre_mlp_norm_proj_grad and fused_pre_mlp_norm_router_grad require "
+                "fused_residual_rmsnorm."
+            )
 
         if self.fused_residual_rmsnorm:
             if self.normalization != "RMSNorm":
