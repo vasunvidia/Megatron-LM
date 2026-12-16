@@ -44,6 +44,26 @@ def get_shared_capture_stream():
     return _shared_capture_stream
 
 
+def set_shared_capture_stream_priority(priority: int) -> None:
+    """Give the shared capture stream the CUDA stream priority `priority` (torch convention:
+    lower is higher). Replaces the stream if it exists with another priority; raises once a
+    full-iteration graph was captured from it (DistributedDataParallelConfig.wgrad_stream)."""
+    global _shared_capture_stream
+    if _shared_capture_stream is not None and _shared_capture_stream.priority == priority:
+        return
+    if _shared_capture_stream is not None and any(
+        graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values()
+    ):
+        raise RuntimeError(
+            "set_shared_capture_stream_priority: a full-iteration CUDA graph was already "
+            "captured from the shared capture stream"
+        )
+    _shared_capture_stream = torch.cuda.Stream(priority=priority)
+    logger.info(
+        f"full-iteration CUDA graph capture stream priority {_shared_capture_stream.priority}"
+    )
+
+
 def get_shared_graph_pool():
     """Return a process-wide handle so all call sites share one graph memory pool.
 

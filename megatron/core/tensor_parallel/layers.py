@@ -931,6 +931,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         gtp_remat_size,
         output_dtype,
         mxfp8_fprop=False,
+        wgrad_sink=None,
     ):
         """Forward.
 
@@ -960,6 +961,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         ctx.tp_group = tp_group
         ctx.gtp_remat_size = gtp_remat_size
         ctx.input_dtype = input.dtype
+        ctx.wgrad_sink = wgrad_sink
 
         if sequence_parallel:
             dim_size = list(input.size())
@@ -1065,6 +1067,15 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                     deferred_wgrad.defer(
                         _make_deferred_main_grad_wgrad(weight, grad_output, total_input)
                     )
+                elif (
+                    getattr(ctx, "wgrad_sink", None) is not None
+                    and not ctx.sequence_parallel
+                    and grad_output.dim() == 2
+                    and total_input.dim() == 2
+                ):
+                    # DistributedDataParallelConfig.wgrad_stream (output layer): the wgrad runs
+                    # on the WGRAD stream (OutputLayerWgradSink); first-write overwrite decided now.
+                    ctx.wgrad_sink.defer(total_input, grad_output, weight)
                 else:
                     from megatron.core.distributed.grad_scale_fold import accumulate_scaled
 
@@ -1133,6 +1144,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
             )
 
         if ctx.allreduce_dgrad:
@@ -1142,6 +1154,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
             grad_input,
             grad_weight,
             grad_bias,
+            None,
             None,
             None,
             None,
@@ -1167,6 +1180,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
     gtp_remat_size: int = 1,
     output_dtype: Optional[torch.dtype] = None,
     mxfp8_fprop: bool = False,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """Linear layer execution with asynchronous communication and
     gradient accumulation fusion in backprop.
@@ -1237,6 +1251,11 @@ def linear_with_grad_accumulation_and_async_allreduce(
             E4M3 with 1x32 block scales). The backward (dgrad, wgrad, gradient accumulation
             fusion, communication) is the unchanged high-precision one. Requires bias=None.
             Defaults to False.
+
+        wgrad_sink (optional): With gradient accumulation fusion, an object whose
+            ``defer(total_input, grad_output, weight)`` computes the weight gradient into
+            ``weight.main_grad`` instead of the inline fused GEMM (the output layer under
+            DistributedDataParallelConfig.wgrad_stream). Not used with sequence parallelism.
     """
 
     tp_group = get_tensor_model_parallel_group_if_none(tp_group)
@@ -1254,6 +1273,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
         gtp_remat_size,
         output_dtype,
         mxfp8_fprop,
+        wgrad_sink,
     ]
 
     if not linear_with_grad_accumulation_and_async_allreduce.warned:
@@ -1665,6 +1685,11 @@ class ColumnParallelLinear(torch.nn.Module):
             gtp_remat_size=self.gtp_remat_size,
             output_dtype=self.output_dtype if output_dtype is None else output_dtype,
             mxfp8_fprop=getattr(self, "mxfp8_fprop", False),
+            **(
+                {"wgrad_sink": self.wgrad_stream_sink}
+                if getattr(self, "wgrad_stream_sink", None) is not None and weight.requires_grad
+                else {}
+            ),
         )
 
         gather_output = self.gather_output

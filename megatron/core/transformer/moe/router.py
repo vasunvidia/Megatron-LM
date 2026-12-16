@@ -148,7 +148,14 @@ class Router(ABC, MegatronModule):
             router_dtype = torch.float32
         elif self.config.moe_router_dtype == 'fp64':
             router_dtype = torch.float64
-        logits = router_gating_linear(input, self.weight, self.bias, router_dtype)
+        logits = router_gating_linear(
+            input,
+            self.weight,
+            self.bias,
+            router_dtype,
+            wgrad_stream=getattr(self, "_wgrad_stream", None),
+            wgrad_stream_hold=getattr(self, "_wgrad_stream_hold", False),
+        )
         return logits
 
     @abstractmethod

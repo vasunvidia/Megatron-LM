@@ -1752,6 +1752,8 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor],
         router_dtype: torch.dtype,
+        wgrad_stream=None,
+        wgrad_stream_hold: bool = False,
     ) -> torch.Tensor:
         """
         Forward pass of the RouterGatingLinearFunction function.
@@ -1761,11 +1763,17 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             weight (torch.Tensor): The weight tensor.
             bias (torch.Tensor): The bias tensor. Could be None.
             router_dtype (torch.dtype): The router dtype.
+            wgrad_stream: Optional Transformer Engine WeightGradStream
+                (DistributedDataParallelConfig.wgrad_stream_router): the backward issues the
+                weight gradient on its stream, straight into ``weight.main_grad``.
+            wgrad_stream_hold (bool): issue it at the next wgrad's issue instead.
 
         Returns:
             torch.Tensor: The output tensor.
         """
         ctx.save_for_backward(inp, weight, bias)
+        ctx.wgrad_stream = wgrad_stream
+        ctx.wgrad_stream_hold = wgrad_stream_hold
         ctx.router_dtype = router_dtype
         ctx.input_dtype = inp.dtype
         ctx.weight_dtype = weight.dtype
@@ -1808,6 +1816,45 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         inp = inp.view(-1, inp_shape[-1])
         grad_output = grad_output.view(-1, grad_shape[-1])
 
+        main_grad = getattr(weight, "main_grad", None)
+        if (
+            ctx.wgrad_stream is not None
+            and te_general_gemm is not None
+            and ctx.router_dtype != torch.float64
+            and main_grad is not None
+            and hasattr(weight, "grad_added_to_main_grad")
+            and tuple(main_grad.shape) == tuple(weight.shape)
+        ):
+            # DistributedDataParallelConfig.wgrad_stream_router: dgrad here, the wgrad on the
+            # WGRAD stream. It computes and stores exactly what the inline path and DDP's
+            # backward hook would: the same GEMM, cast, then copy (first write with
+            # overwrite_main_grad) or add into main_grad.
+            from transformer_engine.pytorch.module.base import get_dummy_wgrad
+
+            router_dtype, weight_dtype = ctx.router_dtype, ctx.weight_dtype
+            grad_input = te_general_gemm(
+                weight.to(router_dtype), grad_output, router_dtype, layout="NN", grad=True
+            )[0].to(ctx.input_dtype)
+            overwrite = getattr(weight, "overwrite_main_grad", False) and not (
+                weight.grad_added_to_main_grad
+            )
+
+            def wgrad(x, dy):
+                gw = te_general_gemm(x.to(router_dtype), dy, router_dtype, layout="NT", grad=True)
+                gw = gw[0].to(weight_dtype)
+                if overwrite:
+                    main_grad.copy_(gw)
+                else:
+                    main_grad.add_(gw)
+
+            ctx.wgrad_stream.issue(
+                [inp, grad_output], wgrad, tag="router", hold=ctx.wgrad_stream_hold
+            )
+            weight.grad_added_to_main_grad = True
+            grad_weight = get_dummy_wgrad(list(weight.shape), weight.dtype)
+            grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
+            return grad_input.view(*inp_shape), grad_weight, grad_bias, None, None, None
+
         if te_general_gemm is not None and ctx.router_dtype != torch.float64:
             grad_input = te_general_gemm(
                 weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
@@ -1823,7 +1870,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
 
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
-        return grad_input, grad_weight, grad_bias, None
+        return grad_input, grad_weight, grad_bias, None, None, None
 
 
 COMPACT_ROUTE_PROBS_FLEX_BACKENDS = ("deepep", "ncclep")
@@ -1834,7 +1881,12 @@ for these backends; HybridEP's int16 indices keep the full-width probs."""
 
 
 def router_gating_linear(
-    inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], router_dtype: torch.dtype
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    router_dtype: torch.dtype,
+    wgrad_stream=None,
+    wgrad_stream_hold: bool = False,
 ) -> torch.Tensor:
     """
     Customized linear layer for router gating.
@@ -1846,11 +1898,16 @@ def router_gating_linear(
         weight (torch.Tensor): The weight tensor.
         bias (torch.Tensor): The bias tensor. Could be None.
         router_dtype (torch.dtype): The router dtype.
+        wgrad_stream: Optional Transformer Engine WeightGradStream for the weight gradient
+            (DistributedDataParallelConfig.wgrad_stream_router).
+        wgrad_stream_hold (bool): Issue that weight gradient one wgrad later.
 
     Returns:
         torch.Tensor: The output tensor.
     """
-    return RouterGatingLinearFunction.apply(inp, weight, bias, router_dtype)
+    return RouterGatingLinearFunction.apply(
+        inp, weight, bias, router_dtype, wgrad_stream, wgrad_stream_hold
+    )
 
 
 def get_moe_expert_padded_width(width: int, config: TransformerConfig) -> int:
