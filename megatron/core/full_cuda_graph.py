@@ -4,6 +4,7 @@
 
 import gc
 import logging
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Optional
 
@@ -72,13 +73,41 @@ class FullIterationGradCopy:
     Replay must stay ordered: forward/backward, gradient conversion, then the
     eager optimizer update. Retained gradient handles are rebound after zero_grad;
     their values may be overwritten by the next forward/backward replay.
+
+    An instance holds two CUDA graphs: its own conversion graph and a reference to the
+    training graph whose pool it allocates from. Call ``release`` (or ``release_all``) when
+    the training graph is discarded, at the latest before the process groups are destroyed.
     """
+
+    # Live instances, so that graph teardown can release them without a handle on the
+    # optimizers that own them.
+    _instances: "weakref.WeakSet[FullIterationGradCopy]" = weakref.WeakSet()
 
     def __init__(self) -> None:
         self.graph = None
         self.forward_backward_graph = None
         self.outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.source_signature = None
+        FullIterationGradCopy._instances.add(self)
+
+    def release(self) -> None:
+        """Drop the conversion graph and the reference to the training graph.
+
+        The reference keeps the training graph and its captured NCCL collectives alive, and
+        destroying the process groups then blocks forever in the NCCL communicator shutdown.
+        The conversion graph lives in the training graph's memory pool. The next ``copy``
+        rebuilds the conversion graph.
+        """
+        self.graph = None
+        self.forward_backward_graph = None
+        self.outputs = []
+        self.source_signature = None
+
+    @classmethod
+    def release_all(cls) -> None:
+        """Release the graphs of every live instance (see ``release``)."""
+        for copier in list(cls._instances):
+            copier.release()
 
     @torch.no_grad()
     def copy(
@@ -416,6 +445,9 @@ class FullCudaGraphWrapper:
                 graph.reset()
                 release_capture_constants(graph)
                 cls.cuda_graph[graph_stage] = None
+            if graph_stage == 'training':
+                # The optimizers' gradient-conversion graphs reference the training graph.
+                FullIterationGradCopy.release_all()
             cls.result[graph_stage] = None
             cls.curr_iteration[graph_stage] = 0
             get_rerun_state_machine().clear_deferred_validations(graph_stage)

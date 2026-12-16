@@ -1,8 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Gradient values, update order, storage aliasing and construction gating of the full-CG
-gradient-conversion graph."""
+"""Gradient values, update order, storage aliasing, construction gating and teardown of the
+full-CG gradient-conversion graph."""
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -298,3 +300,43 @@ def test_layer_wise_optimizer_selects_graph_copy_wrapper(cuda_graph_impl, enable
         assert isinstance(wrapped, GraphedGradCopyFloat16Optimizer) is enabled
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("teardown", ["release_all", "reset_cuda_graph"])
+def test_teardown_releases_conversion_and_training_graphs(monkeypatch, teardown):
+    """No CUDA graph may outlive the training graph's teardown: a live training graph keeps its
+    captured NCCL work, and destroying the process groups then blocks forever."""
+    Utils.initialize_distributed()
+    monkeypatch.setattr(FullCudaGraphWrapper, "cuda_graph", {"training": None, "validation": None})
+    copier = FullIterationGradCopy()
+    source = torch.full((1024,), 3.0, device="cuda", dtype=torch.bfloat16)
+    model = torch.nn.Parameter(torch.empty_like(source), requires_grad=False)
+    model.main_grad = source
+    master = torch.nn.Parameter(torch.zeros(1024, device="cuda"))
+
+    def copy():
+        master.grad = source.float()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=get_shared_capture_stream()):
+        source.fill_(3.0)
+    FullCudaGraphWrapper.cuda_graph["training"] = graph
+    graph.replay()
+    copier.copy(copy, [([model], [master])])
+    graphs = [weakref.ref(graph), weakref.ref(copier.graph)]
+    del graph
+    if teardown == "release_all":
+        # As the training loop's teardown does: drop the wrapper's graphs, then release.
+        FullCudaGraphWrapper.cuda_graph["training"] = None
+        gc.collect()
+        assert all(ref() is not None for ref in graphs), "the copier holds both graphs"
+        FullIterationGradCopy.release_all()
+    else:
+        FullCudaGraphWrapper(lambda **kwargs: None).reset_cuda_graph("training")
+    gc.collect()
+    assert all(ref() is None for ref in graphs)
+    assert copier.graph is None and copier.forward_backward_graph is None and not copier.outputs
+    # Without a training graph the copier converts eagerly.
+    master.grad = None
+    copier.copy(copy, [([model], [master])])
+    torch.testing.assert_close(master.grad, source.float())
