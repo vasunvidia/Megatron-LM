@@ -901,10 +901,24 @@ class TransformerConfig(ModelParallelConfig):
     same saved operands, the same gradient accumulation fusion into ``main_grad`` and the same
     tensor/sequence-parallel communication. Unlike ``fp8_output_proj`` (forward and backward in
     MXFP8 through a TE linear) the gradients therefore do not depend on the forward's precision.
-    Requires fp8 set with fp8_recipe='mxfp8'; mutually exclusive with ``fp8_output_proj``. The
-    output layer must have no bias and no generalized tensor parallelism, and hidden_size and
-    the per-partition vocabulary size must be multiples of 32; a GEMM whose token count is not
-    a multiple of 32 runs in high precision (warned once)."""
+    Requires fp8 set with fp8_recipe='mxfp8', or fp4 (NVFP4 recipe); mutually exclusive with
+    ``fp8_output_proj``. The output layer must have no bias and no generalized tensor
+    parallelism, and hidden_size and the per-partition vocabulary size must be multiples of 32;
+    a GEMM whose token count is not a multiple of 32 runs in high precision (warned once)."""
+
+    attention_proj_save_quantized_input: bool = False
+    """If True, the attention output projection (``linear_proj``, a Transformer Engine linear)
+    saves its quantized column-wise input for the wgrad GEMM, written by the forward's cast
+    together with the row-wise copy (Transformer Engine's default), instead of the
+    high-precision input that Megatron otherwise asks it to keep under fp8 (non-delayed
+    recipes) and fp4 (``set_save_original_input``). The backward then skips re-quantizing the
+    input column-wise (under NVFP4: the post-RHT amax and the RHT column-wise cast per layer)
+    at the cost of keeping the quantized column-wise copy alive until the backward (NVFP4:
+    tokens x in_features x (1/2 + 1/16) bytes per layer; MXFP8: x (1 + 1/32)); the
+    high-precision attention output stays saved by the core attention backward either way.
+    Numerically identical whenever the input quantizer is deterministic (no stochastic
+    rounding on activations, which is the case for the NVFP4 and MXFP8 recipes). No effect
+    without fp8 / fp4."""
 
     output_layer_late_grad_reduce: bool = False
     """If True, the GPT model registers its output layer right after the embedding instead of
@@ -929,7 +943,8 @@ class TransformerConfig(ModelParallelConfig):
     Transformer Engine without it ignores the setting."""
 
     fp8_dot_product_attention_skip_window_layers: bool = False
-    """When set to True together with fp8_dot_product_attention, the sliding-window attention
+    """When set to True together with fp8_dot_product_attention (under an fp8 or an fp4 recipe;
+    the NVFP4 recipe's FP8 attention is turned off the same way), the sliding-window attention
     layers (see window_size and window_attn_skip_freq) run their core attention outside the FP8
     autocast, i.e. in the model's high-precision dtype, while the full-attention layers keep the
     FP8 implementation. For narrow windows the FP8 path's per-call costs (Q/K/V/dO quantization and
@@ -2736,10 +2751,12 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.fp8_dot_product_attention_skip_window_layers and not (
-            self.fp8 and self.fp8_dot_product_attention and self.window_size is not None
+            (self.fp8 or self.fp4)
+            and self.fp8_dot_product_attention
+            and self.window_size is not None
         ):
             raise ValueError(
-                "fp8_dot_product_attention_skip_window_layers requires fp8, "
+                "fp8_dot_product_attention_skip_window_layers requires fp8 or fp4, "
                 "fp8_dot_product_attention=True and a sliding window (window_size)."
             )
 
@@ -2817,9 +2834,13 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.fp8_output_proj_fprop_only:
-            if not self.fp8:
-                raise ValueError("fp8_output_proj_fprop_only must be used together with fp8 mode.")
-            if self.fp8_recipe != Fp8Recipe.mxfp8:
+            # The MXFP8 forward GEMM uses its own MXFP8 quantizers (no recipe state), so it also
+            # runs under an FP4 (NVFP4) recipe, whose autocast does not cover the output layer.
+            if not (self.fp8 or self.fp4):
+                raise ValueError(
+                    "fp8_output_proj_fprop_only must be used together with fp8 or fp4 mode."
+                )
+            if self.fp8 and self.fp8_recipe != Fp8Recipe.mxfp8:
                 raise ValueError(
                     "fp8_output_proj_fprop_only requires fp8_recipe='mxfp8', got "
                     f"'{self.fp8_recipe}'."

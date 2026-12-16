@@ -54,6 +54,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "attention_cp_layout": "zigzag",
     "attention_dropout": 0.0,
     "attention_output_gate": False,
+    "attention_proj_save_quantized_input": False,
     "attention_softmax_in_fp32": False,
     "attn_logit_softcapping": None,
     "autocast_dtype": "torch.bfloat16",
