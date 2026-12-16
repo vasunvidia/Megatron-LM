@@ -460,6 +460,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_hybridep_ep1_quantized_dispatch": False,
     "moe_hybridep_ep1_local_combine": False,
     "moe_hybridep_ep1_fused_residual_add": False,
+    "fp8_dot_product_attention_qkv_amax_from_producer": False,
 }
 # Fields to ignore entirely (ephemeral, environment-specific, very large).
 SKIP_FIELDS = set()

@@ -2617,6 +2617,32 @@ _te_dpa_supports_no_load_balance = (
     and "load_balancing_strategy"
     in inspect.signature(te.pytorch.DotProductAttention.set_context_parallel_group).parameters
 )
+# Transformer Engine builds whose DotProductAttention.forward takes a precomputed Q/K/V amax.
+_te_dpa_supports_qkv_amax = (
+    "qkv_amax" in inspect.signature(te.pytorch.DotProductAttention.forward).parameters
+)
+
+# Attribute under which a Q/K/V producer attaches the amax of its outputs to the query tensor
+# (fp8_dot_product_attention_qkv_amax_from_producer).
+_FP8_QKV_AMAX_ATTR = "_mcore_fp8_qkv_amax"
+
+
+def set_fp8_qkv_amax(query: Tensor, amax: Tensor) -> None:
+    """Attach the Q/K/V amax computed by their producer to the query tensor.
+
+    For fp8_dot_product_attention_qkv_amax_from_producer: ``amax`` must be a one-element float32
+    CUDA tensor holding the maximum of ``|x|`` over every element of the query, key and value
+    tensors that are passed unchanged to the layer's TEDotProductAttention (NaN elements ignored),
+    i.e. exactly what FP8 current scaling would compute over their concatenation. Producers should
+    attach it only when the core attention module has ``qkv_amax_from_producer`` set; the module
+    consumes (removes) it in its forward.
+    """
+    setattr(query, _FP8_QKV_AMAX_ATTR, amax)
+
+
+def pop_fp8_qkv_amax(query: Tensor) -> Optional[Tensor]:
+    """Remove and return the amax attached with set_fp8_qkv_amax (None if there is none)."""
+    return query.__dict__.pop(_FP8_QKV_AMAX_ATTR, None)
 
 
 class TEDotProductAttention(te.pytorch.DotProductAttention):
@@ -2788,6 +2814,19 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             )
             extra_kwargs["window_size"] = config.window_size
             self.fp8_dpa_skipped = self.config.fp8_dot_product_attention_skip_window_layers
+
+        # The Q/K/V producer may hand over the amax of Q, K and V for FP8 current-scaling
+        # attention (fp8_dot_product_attention_qkv_amax_from_producer); not for layers that run
+        # core attention outside the FP8 autocast.
+        self.qkv_amax_from_producer = (
+            self.config.fp8_dot_product_attention_qkv_amax_from_producer
+            and not self.fp8_dpa_skipped
+        )
+        if self.config.fp8_dot_product_attention_qkv_amax_from_producer:
+            assert _te_dpa_supports_qkv_amax, (
+                f"Transformer-Engine v{get_te_version()} DotProductAttention.forward does not take "
+                "`qkv_amax`, so fp8_dot_product_attention_qkv_amax_from_producer cannot be used."
+            )
 
         if is_te_min_version("1.10.0"):
             # TE 1.10.0 introduces the ability to set the different k and v channels
@@ -2979,6 +3018,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         bf16_backward: Optional[bool] = None,
     ) -> torch.Tensor:
         """Forward."""
+        qkv_amax = pop_fp8_qkv_amax(query) if self.qkv_amax_from_producer else None
         high_precision = fp8_autocast(enabled=False) if self.fp8_dpa_skipped else nullcontext()
         with self._temporary_runtime_context_parallel_group(packed_seq_params), high_precision:
             return self._forward(
@@ -2991,6 +3031,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 packed_seq_params=packed_seq_params,
                 num_splits=num_splits,
                 bf16_backward=bf16_backward,
+                qkv_amax=qkv_amax,
             )
 
     def _forward(
@@ -3004,6 +3045,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         packed_seq_params: Optional[PackedSeqParams] = None,
         num_splits: Optional[int] = None,
         bf16_backward: Optional[bool] = None,
+        qkv_amax: Optional[Tensor] = None,
     ) -> torch.Tensor:
         """Run TE attention after the runtime CP binding has been installed."""
         # Default to constructor-provided num_splits unless explicitly overridden
@@ -3095,6 +3137,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 _fa_kwargs["num_splits"] = num_splits
             if bf16_backward is not None:
                 _fa_kwargs["bf16_backward"] = bf16_backward
+            if qkv_amax is not None:
+                _fa_kwargs["qkv_amax"] = qkv_amax
 
             core_attn_out = super().forward(query, key, value, attention_mask, **_fa_kwargs)
 
@@ -3127,6 +3171,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 _fa_kwargs["num_splits"] = num_splits
             if bf16_backward is not None:
                 _fa_kwargs["bf16_backward"] = bf16_backward
+            if qkv_amax is not None:
+                _fa_kwargs["qkv_amax"] = qkv_amax
             core_attn_out = super().forward(query, key, value, attention_mask, **_fa_kwargs)
 
         return core_attn_out
