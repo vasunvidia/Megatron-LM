@@ -1708,10 +1708,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 grads_for_norm.append(grad)
         return grads_for_norm
 
-    def _clip_grads_by_total_norm(self, params, max_norm, total_norm, use_decoupled_grad):
+    def _clip_grads_by_total_norm(
+        self, params, max_norm, total_norm, use_decoupled_grad, defer_scale=False
+    ):
         if not self._use_flat_bucket_adam:
             return super()._clip_grads_by_total_norm(
-                params, max_norm, total_norm, use_decoupled_grad
+                params, max_norm, total_norm, use_decoupled_grad, defer_scale
             )
         # The flat Adam kernel multiplies the grads by the coefficient that
         # clip_grad_by_total_norm_fp32 would apply with multi_tensor_scale(_tensor).

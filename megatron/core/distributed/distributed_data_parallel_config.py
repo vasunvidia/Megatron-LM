@@ -502,9 +502,9 @@ class DistributedDataParallelConfig:
             self.fsdp_double_buffer = True
         if self.use_megatron_fsdp and self.megatron_fsdp_version == 1 and self.nccl_ub:
             self.fsdp_double_buffer = True
+        self.wgrad_stream_hold = tuple(self.wgrad_stream_hold)
         if self.fp4_expert_param_gather:
             self.fp4_expert_param_layout = True
-        self.wgrad_stream_hold = tuple(self.wgrad_stream_hold)
 
     def validate(self) -> None:
         """Check user settings without mutation, including edits after construction.

@@ -906,6 +906,17 @@ class TransformerConfig(ModelParallelConfig):
     parallelism, and hidden_size and the per-partition vocabulary size must be multiples of 32;
     a GEMM whose token count is not a multiple of 32 runs in high precision (warned once)."""
 
+    output_layer_late_grad_reduce: bool = False
+    """If True, the GPT model registers its output layer right after the embedding instead of
+    after the decoder, so the output weight comes right after the embedding in the parameter
+    order. DDP lays its buckets out in reverse parameter order (the backward order), so the
+    output weight's gradient is then reduced together with the first layers' (second-to-last
+    bucket) instead of first. Meant for DistributedDataParallelConfig.wgrad_stream with a
+    deferred output-layer wgrad (wgrad_stream_output_layer_chunks > 1), whose last chunk would
+    otherwise delay the first reduce-scatter. Changes the parameter (and bucket) order only:
+    names and state-dict keys are unchanged. No effect with tied embedding and output weights
+    or without both an embedding and an output layer on this pipeline stage."""
+
     attention_proj_save_quantized_input: bool = False
     """If True, the attention output projection (``linear_proj``, a Transformer Engine linear)
     saves its quantized column-wise input for the wgrad GEMM, written by the forward's cast
@@ -919,17 +930,6 @@ class TransformerConfig(ModelParallelConfig):
     Numerically identical whenever the input quantizer is deterministic (no stochastic
     rounding on activations, which is the case for the NVFP4 and MXFP8 recipes). No effect
     without fp8 / fp4."""
-
-    output_layer_late_grad_reduce: bool = False
-    """If True, the GPT model registers its output layer right after the embedding instead of
-    after the decoder, so the output weight comes right after the embedding in the parameter
-    order. DDP lays its buckets out in reverse parameter order (the backward order), so the
-    output weight's gradient is then reduced together with the first layers' (second-to-last
-    bucket) instead of first. Meant for DistributedDataParallelConfig.wgrad_stream with a
-    deferred output-layer wgrad (wgrad_stream_output_layer_chunks > 1), whose last chunk would
-    otherwise delay the first reduce-scatter. Changes the parameter (and bucket) order only:
-    names and state-dict keys are unchanged. No effect with tied embedding and output weights
-    or without both an embedding and an output layer on this pipeline stage."""
 
     fp8_dot_product_attention: bool = False
     """When set to True, use the FP8 implementation of Dot Product Attention."""
