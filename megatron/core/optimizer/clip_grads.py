@@ -59,6 +59,7 @@ from ..tensor_parallel import (
 )
 from ..transformer.module import param_is_not_shared
 from ..utils import get_data_parallel_group_if_dtensor, to_local_if_dtensor
+from . import fast_optim_step
 
 
 def get_grad_norm_fp32(
@@ -131,22 +132,33 @@ def get_grad_norm_fp32(
         ):
             total_norm = grad_norm**norm_type
         elif norm_type == 2.0:
-            dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
-            if use_single_launch_l2norm:
-                if multi_tensor_l2norm_single_launch is None:
-                    raise RuntimeError(
-                        "use_single_launch_grad_norm requires Transformer Engine with "
-                        "multi_tensor_l2norm_single_launch."
-                    )
-                l2_norm_fn = multi_tensor_l2norm_single_launch
-            else:
-                l2_norm_fn = l2_norm_impl
-            # Use apex's multi-tensor applier for efficiency reasons.
-            # Multi-tensor applier takes a function and a list of list
-            # and performs the operation on that list all in one kernel.
-            grad_norm, _ = multi_tensor_applier(
-                l2_norm_fn, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
-            )
+            grad_norm = None
+            if (
+                not use_single_launch_l2norm
+                and _te_multi_tensor_kernels()
+                and fast_optim_step.fast_optim_step_enabled()
+            ):
+                # Bitwise-identical, single-launch replacement of TE's multi_tensor_l2norm.
+                grad_norm = fast_optim_step.multi_tensor_l2norm(
+                    grads_for_norm, chunk_size=multi_tensor_applier.chunk_size
+                )
+            if grad_norm is None:
+                dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
+                if use_single_launch_l2norm:
+                    if multi_tensor_l2norm_single_launch is None:
+                        raise RuntimeError(
+                            "use_single_launch_grad_norm requires Transformer Engine with "
+                            "multi_tensor_l2norm_single_launch."
+                        )
+                    l2_norm_fn = multi_tensor_l2norm_single_launch
+                else:
+                    l2_norm_fn = l2_norm_impl
+                # Use apex's multi-tensor applier for efficiency reasons.
+                # Multi-tensor applier takes a function and a list of list
+                # and performs the operation on that list all in one kernel.
+                grad_norm, _ = multi_tensor_applier(
+                    l2_norm_fn, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
+                )
             # Since we will be summing across data parallel groups,
             # we need the pow(norm-type).
             total_norm = grad_norm**norm_type
@@ -171,11 +183,35 @@ def get_grad_norm_fp32(
     return total_norm
 
 
+def _te_multi_tensor_kernels() -> bool:
+    """Whether the multi-tensor kernels in use are Transformer Engine's (the fast optimizer-step
+    kernels reproduce those bit for bit, not apex's or the local fallbacks)."""
+    return multi_tensor_scale_tensor_impl is not None
+
+
+def grads_for_clipping(
+    parameters: Union[List[torch.Tensor], torch.Tensor], use_decoupled_grad: bool = False
+) -> List[torch.Tensor]:
+    """The (local) gradients that clip_grad_by_total_norm_fp32 scales."""
+    grads = []
+    for param in parameters:
+        if use_decoupled_grad:
+            if hasattr(param, "decoupled_grad") and param.decoupled_grad is not None:
+                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16]
+                grads.append(to_local_if_dtensor(param.decoupled_grad).detach())
+        else:
+            if param.grad is not None:
+                assert param.grad.dtype in [torch.float32, torch.bfloat16]
+                grads.append(to_local_if_dtensor(param.grad).detach())
+    return grads
+
+
 def clip_grad_by_total_norm_fp32(
     parameters: Union[List[torch.Tensor], torch.Tensor],
     max_norm: Union[int, float],
     total_norm: Union[float, torch.Tensor],
     use_decoupled_grad: bool = False,
+    defer_scale: bool = False,
 ):
     """Clips the gradients of an iterable of parameters in FP32 by total norm.
 
@@ -190,21 +226,14 @@ def clip_grad_by_total_norm_fp32(
         use_decoupled_grad (bool, optional): Whether to read from the
             '.decoupled_grad' attribute instead of the standard '.grad'.
             Defaults to False.
+        defer_scale (bool, optional): Only compute and return the clip coefficient (a
+            tensor) without scaling the gradients; the caller must apply it (the fast
+            optimizer step fuses it into the Adam kernel). Requires a tensor total_norm.
+
+    Returns:
+        The clip coefficient (clamped to 1.0 when it is a tensor).
     """
-    # Grads.
-    params = []
-    grads = []
-    for param in parameters:
-        if use_decoupled_grad:
-            if hasattr(param, "decoupled_grad") and param.decoupled_grad is not None:
-                assert param.decoupled_grad.dtype in [torch.float32, torch.bfloat16]
-                params.append(param)
-                grads.append(to_local_if_dtensor(param.decoupled_grad).detach())
-        else:
-            if param.grad is not None:
-                assert param.grad.dtype in [torch.float32, torch.bfloat16]
-                params.append(param)
-                grads.append(to_local_if_dtensor(param.grad).detach())
+    grads = grads_for_clipping(parameters, use_decoupled_grad)
 
     # Scale.
     if isinstance(total_norm, torch.Tensor) and total_norm.dtype == torch.float64:
@@ -215,24 +244,37 @@ def clip_grad_by_total_norm_fp32(
         clip_coeff = torch.full_like(total_norm, max_norm) / (total_norm + 1.0e-6)
     else:
         clip_coeff = max_norm / (total_norm + 1.0e-6)
-    dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
     if isinstance(clip_coeff, torch.Tensor):
         clip_coeff.clamp_max_(1.0)
+        # The kernels read a float32 scale. A float64 coefficient is rounded here, once, as a
+        # Python float is when it is passed to the float-scalar kernel below.
+        clip_coeff = clip_coeff.to(torch.float32)
+        if defer_scale:
+            return clip_coeff
         assert (
             multi_tensor_scale_tensor_impl is not None
         ), "clip_coeff is tensor type. But multi_tensor_scale_tensor not available."
-        # The kernel reads a float32 scale. A float64 coefficient is rounded here, once, as a
-        # Python float is when it is passed to the float-scalar kernel below.
-        multi_tensor_applier(
-            multi_tensor_scale_tensor_impl,
-            dummy_overflow_buf,
-            [grads, grads],
-            clip_coeff.to(torch.float32),
-        )
-    elif clip_coeff < 1.0:
-        multi_tensor_applier(
-            multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        apply_clip_coeff_(grads, clip_coeff)
+    else:
+        assert not defer_scale, "defer_scale requires a tensor total_norm"
+        if clip_coeff < 1.0:
+            dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
+            multi_tensor_applier(
+                multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff
+            )
+    return clip_coeff
+
+
+def apply_clip_coeff_(grads: List[torch.Tensor], clip_coeff: torch.Tensor):
+    """grads *= clip_coeff (a [1] fp32 tensor) in place, as TE multi_tensor_scale_tensor."""
+    if fast_optim_step.fast_optim_step_enabled() and fast_optim_step.multi_tensor_scale_(
+        grads, clip_coeff
+    ):
+        return
+    dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
+    multi_tensor_applier(
+        multi_tensor_scale_tensor_impl, dummy_overflow_buf, [grads, grads], clip_coeff
+    )
 
 
 def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:

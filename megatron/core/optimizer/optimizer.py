@@ -54,9 +54,15 @@ from ..fp8_utils import (
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
-from . import clip_grads, deferred_step
+from . import clip_grads, deferred_step, fast_optim_step
 from .bucket_grad_norm import BucketGradNorm, get_bucket_grad_norm
-from .clip_grads import clip_grad_by_total_norm_fp32, count_zeros_fp32, get_grad_norm_fp32
+from .clip_grads import (
+    apply_clip_coeff_,
+    clip_grad_by_total_norm_fp32,
+    count_zeros_fp32,
+    get_grad_norm_fp32,
+    grads_for_clipping,
+)
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
 
@@ -321,21 +327,23 @@ def _clip_optimizer_grads_by_total_norm(
     max_norm: float,
     total_norm: Union[float, torch.Tensor],
     use_decoupled_grad: bool,
-) -> None:
+    defer_scale: bool = False,
+):
     """Clip the gradients of ``params`` owned by ``optimizer`` by the total norm.
 
     Megatron optimizers may change how their gradients are clipped (see
     ``MegatronOptimizer._clip_grads_by_total_norm``); other optimizers use the FP32 multi-tensor
-    scaling.
+    scaling. Returns the clip coefficient when ``defer_scale`` leaves the scaling to the step.
     """
     if isinstance(optimizer, MegatronOptimizer):
-        optimizer._clip_grads_by_total_norm(
-            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad
+        # Overriding optimizers (flat bucket Adam) never defer, so they need not take the keyword.
+        extra = {'defer_scale': True} if defer_scale else {}
+        return optimizer._clip_grads_by_total_norm(
+            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad, **extra
         )
-    else:
-        clip_grad_by_total_norm_fp32(
-            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad
-        )
+    return clip_grad_by_total_norm_fp32(
+        params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad, defer_scale=defer_scale
+    )
 
 
 def _use_single_launch_l2norm(config: Any) -> bool:
@@ -659,11 +667,24 @@ class MegatronOptimizer(ABC):
         max_norm: float,
         total_norm: Union[float, torch.Tensor],
         use_decoupled_grad: bool,
-    ) -> None:
-        """Clip the gradients of ``params`` (owned by this optimizer) by the total norm."""
-        clip_grad_by_total_norm_fp32(
-            params, max_norm, total_norm, use_decoupled_grad=use_decoupled_grad
+        defer_scale: bool = False,
+    ):
+        """Clip the gradients of ``params`` (owned by this optimizer) by the total norm.
+
+        With ``defer_scale`` the scaling is left to the optimizer step and the clip coefficient is
+        returned (MCORE_FAST_OPTIM_STEP)."""
+        return clip_grad_by_total_norm_fp32(
+            params,
+            max_norm,
+            total_norm,
+            use_decoupled_grad=use_decoupled_grad,
+            defer_scale=defer_scale,
         )
+
+    def _can_defer_clip_scale(self, params, total_norm) -> bool:
+        """Whether the clip-by-norm scale of `params` can be deferred into the optimizer step
+        (see MixedPrecisionOptimizer)."""
+        return False
 
     def clip_grad_norm(self, clip_grad: float) -> float:
         """Compute and return grad norm, also clip grads.
@@ -688,13 +709,19 @@ class MegatronOptimizer(ABC):
                 else:
                     main_params.append(p)
             if main_params:
-                _clip_optimizer_grads_by_total_norm(
+                defer = not params_by_grad_norm_group and self._can_defer_clip_scale(
+                    main_params, grad_norm
+                )
+                clip_coeff = _clip_optimizer_grads_by_total_norm(
                     self,
                     main_params,
                     clip_grad,
                     grad_norm,
                     use_decoupled_grad=self._uses_decoupled_grad(main_params),
+                    defer_scale=defer,
                 )
+                if defer:
+                    self._deferred_clip_coeff = clip_coeff
             for grad_norm_group, grouped_params in params_by_grad_norm_group.items():
                 group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
                 if group_grad_norm is None:
@@ -1043,9 +1070,51 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             return self._scale_one
         return self.grad_scaler.scale
 
+    def _can_defer_clip_scale(self, params, total_norm) -> bool:
+        """With MCORE_FAST_OPTIM_STEP=1, the clip-by-norm scale of the bf16 decoupled grads is
+        fused into the fast Adam kernel (bitwise identical to scaling first). Only when nothing
+        reads the scaled gradients before the optimizer step and every gradient the step uses
+        is clipped with the same coefficient (the caller checks the latter)."""
+        return (
+            not self.is_stub_optimizer
+            and isinstance(total_norm, torch.Tensor)
+            and fast_optim_step.fuse_clip_into_adam_enabled()
+            and not self.config.log_num_zeros_in_grad
+            and self._uses_decoupled_grad(params)
+            and fast_optim_step.fused_adam_supported(self.optimizer)
+            and self.optimizer.use_decoupled_grad
+        )
+
+    def _inner_optimizer_step(self):
+        """self.optimizer.step(), applying a clip coefficient deferred by clip_grad_norm."""
+        clip_coeff = getattr(self, '_deferred_clip_coeff', None)
+        self._deferred_clip_coeff = None
+        # MCORE_OPTIM_WEIGHT_AMAX=1: per-weight max|w| of the updated shards (param_amax.py).
+        amax_set = getattr(self, '_param_amax', None)
+        if amax_set is not None:
+            amax_set.begin_step()
+        if fast_optim_step.fast_optim_step_enabled() and fast_optim_step.fused_adam_step(
+            self.optimizer, clip_coeff, amax_set=amax_set
+        ):
+            if amax_set is not None:
+                amax_set.finish_step()
+            return
+        if clip_coeff is not None:
+            apply_clip_coeff_(
+                grads_for_clipping(
+                    self.get_parameters(), self._uses_decoupled_grad(self.get_parameters())
+                ),
+                clip_coeff,
+            )
+        self.optimizer.step()
+        if amax_set is not None:
+            amax_set.finish_step()
+
     def reload_model_params(self, state_dict=None):
         if self.param_groups:
             self._copy_model_params_to_main_params(state_dict=state_dict)
+        if getattr(self, '_param_amax', None) is not None:
+            self._param_amax.refresh()
 
     @override
     def _stage_model_params_from_main_params(self) -> None:
@@ -1126,7 +1195,7 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
                 barrier=self.config.barrier_with_L1_time
             )
         if not self.is_stub_optimizer:
-            self.optimizer.step()
+            self._inner_optimizer_step()
         if timers is not None:
             timers('optimizer-inner-step').stop()
 
@@ -1169,6 +1238,7 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             return deferred_step.defer_step(self, 0)
         timers = self.config.timers
         self.grad_norms_by_group = {}
+        self._deferred_clip_coeff = None
 
         found_inf_flag = self.prepare_grads()
         if found_inf_flag:
@@ -2476,6 +2546,8 @@ class ChainedOptimizer(MegatronOptimizer):
             # Host part only; the update runs at the start of the next forward_backward.
             return deferred_step.defer_step(self, None)
         self.grad_norms_by_group = {}
+        for optimizer in self.chained_optimizers:
+            optimizer._deferred_clip_coeff = None
         found_inf_flag = self.prepare_grads()
         if found_inf_flag:
             return False, None, None
@@ -2538,13 +2610,19 @@ class ChainedOptimizer(MegatronOptimizer):
 
             if optimizer.config.clip_grad > 0.0:
                 if main_params:
-                    _clip_optimizer_grads_by_total_norm(
+                    defer = not params_by_grad_norm_group and optimizer._can_defer_clip_scale(
+                        main_params, grad_norm
+                    )
+                    clip_coeff = _clip_optimizer_grads_by_total_norm(
                         optimizer,
                         main_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=grad_norm,
                         use_decoupled_grad=use_decoupled_grad,
+                        defer_scale=defer,
                     )
+                    if defer:
+                        optimizer._deferred_clip_coeff = clip_coeff
                 for grad_norm_group, grouped_params in params_by_grad_norm_group.items():
                     group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
                     if group_grad_norm is None:
