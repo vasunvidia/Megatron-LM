@@ -342,6 +342,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "in a fixed order; bit-identical to PyTorch's embedding backward followed by main_grad.add_.",
     ),
     KernelEntry(
+        name="fused_qkv_rope_fp8_backward",
+        sources=("megatron/core/fusions/fused_qkv_rope_fp8.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="QKV RoPE backward (Triton, and TE's fused_qkv_rope_backward_with_rht_amax under "
+        "MCORE_FAST_QKV_ROPE_BWD_RHT_AMAX): elementwise with unique stores; the RHT amaxes are a "
+        "max reduction (order independent). Replayed bit for bit, output and amaxes.",
+    ),
+    KernelEntry(
         name="fused_moe_residual_add",
         sources=("megatron/core/fusions/fused_moe_residual_add.py",),
         tests=(K + "test_fused_triton_kernels.py",),

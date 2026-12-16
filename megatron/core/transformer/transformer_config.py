@@ -690,6 +690,13 @@ class TransformerConfig(ModelParallelConfig):
     """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads.
     With qk_layernorm (TE RMSNorm), the Q/K norm is fused into the same Triton kernel."""
 
+    fused_qkv_rope_fp8_attention: bool = False
+    """If set, fuse the RoPE of the single QKV tensor with the FP8 current-scaling quantization of
+    Q/K/V and pass FP8 Q/K/V to TransformerEngine attention (falls back to the regular fused RoPE
+    whenever attention does not run FP8 current-scaling fused attention). Requires
+    fused_single_qkv_rope, head dim 128, and no context parallelism; not used with checkpointed
+    or offloaded core attention."""
+
     fused_residual_rmsnorm: bool = False
     """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
 
@@ -4682,6 +4689,19 @@ class TransformerConfig(ModelParallelConfig):
         if self.fused_single_qkv_rope:
             if self.attention_output_gate:
                 raise ValueError("fused_single_qkv_rope does not support gated attention for now.")
+
+        if self.fused_qkv_rope_fp8_attention and not self.fused_single_qkv_rope:
+            raise ValueError("fused_qkv_rope_fp8_attention requires fused_single_qkv_rope.")
+        if (
+            self.fused_qkv_rope_fp8_attention
+            and self.fp8_dot_product_attention_qkv_amax_from_producer
+        ):
+            # The fused RoPE + FP8 path hands Transformer Engine already quantized Q/K/V; the
+            # producer amax is meant for BF16 Q/K/V that TE quantizes itself.
+            raise ValueError(
+                "fused_qkv_rope_fp8_attention and fp8_dot_product_attention_qkv_amax_from_producer "
+                "are mutually exclusive."
+            )
 
         if self.multi_latent_attention and self.rotary_interleaved:
             raise ValueError("rotary_interleaved does not work with multi_latent_attention.")

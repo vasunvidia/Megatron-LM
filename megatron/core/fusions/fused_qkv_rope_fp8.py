@@ -1,0 +1,638 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Fused RoPE + FP8 current-scaling quantization of the attention inputs.
+
+Takes the QKV GEMM output ``[s, b, g, (hq + 2) * d]`` (bf16) and returns the rotated Q, K and V as
+TransformerEngine ``Float8Tensor`` s sharing one current-scaling scale, ready to be passed to
+TE ``DotProductAttention`` as FP8 inputs. Two Triton passes are needed because current scaling
+needs the global amax before the first cast:
+
+* amax pass: persistent, rotates Q/K (rounded to bf16 like TE's RoPE output) and reduces
+  amax(|Q|, |K|, |V|) with one atomic per CTA; the last CTA turns the amax into the scale.
+* cast pass: rotates again and writes e4m3 values, visiting tokens in reverse order so the tail
+  of the amax pass is still in L2.
+
+Forward results are bitwise identical to TE's fused QKV RoPE followed by current-scaling
+quantization. The backward is TE's fused QKV RoPE backward applied to the gradients returned by
+attention in bf16. With ``MCORE_FAST_QKV_ROPE_BWD=1`` it runs as a bandwidth-bound Triton kernel
+instead, bitwise identical to TE's ``fused_qkv_rope_backward`` (sbhd, non-interleaved, no CP).
+With ``MCORE_FAST_QKV_ROPE_BWD_RHT_AMAX=1`` (and ``MCORE_FAST_QKV_ROPE_BWD=1``) the backward runs
+TE's ``fused_qkv_rope_backward_with_rht_amax`` instead: the same result, plus the NVFP4 RHT amaxes
+of the QKV output gradient, which TE then uses for the NVFP4 cast of that gradient in the QKV
+linear's backward (no separate amax pass over it). Default off.
+"""
+
+import os
+from typing import Dict, List, Optional, Tuple
+from unittest.mock import MagicMock
+
+import torch
+from packaging import version
+
+from megatron.core.utils import null_decorator
+
+try:
+    import triton
+    import triton.language as tl
+
+    if version.parse(triton.__version__) < version.parse("3.4.0") and not torch.cuda.is_available():
+        HAVE_TRITON = False
+    else:
+        HAVE_TRITON = tl.constexpr(version.parse(triton.__version__) >= version.parse("2.0.0"))
+except ImportError:
+    HAVE_TRITON = False
+
+if not HAVE_TRITON:
+    triton = MagicMock()
+    triton.jit = null_decorator
+    tl = MagicMock()
+else:
+    try:
+        from triton.language.extra import libdevice
+    except ImportError:  # older Triton
+        from triton.language.extra.cuda import libdevice
+
+try:
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.cpp_extensions.fused_attn import QKVFormat
+    from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
+    from transformer_engine.pytorch.tensor.float8_tensor import Float8Tensor
+
+    HAVE_TE = True
+except ImportError:
+    HAVE_TE = False
+
+try:
+    from transformer_engine.pytorch.precomputed_rht_amax import (
+        fused_qkv_rope_backward_with_rht_amax,
+    )
+
+    HAVE_TE_RHT_AMAX = True
+except ImportError:
+    HAVE_TE_RHT_AMAX = False
+
+_HEAD_DIM = 128
+_FP8_E4M3_MAX = 448.0
+_AMAX_WARPS = 2
+_CAST_WARPS = 4
+_AMAX_STAGES = 3
+_CTAS_PER_SM = 4
+
+
+@triton.jit
+def _finalize_scale(ws_ptr, scale_inv_ptr, n_prog, eps, FP8MAX: tl.constexpr, POW2: tl.constexpr):
+    """Run by every CTA after its amax atomic; the last one turns amax into the scale (TE's
+    compute_scale_from_amax) and hands the workspace [amax, counter, scale] back zeroed."""
+    cnt = tl.atomic_add(ws_ptr + 1, 1.0)
+    if cnt == n_prog - 1:
+        amax = tl.atomic_xchg(ws_ptr, 0.0)
+        tl.atomic_xchg(ws_ptr + 1, 0.0)
+        bad = (amax == float("inf")) | (amax != amax)
+        amax = tl.where(amax < eps, eps, amax)
+        bad = bad | (amax == 0.0)
+        scale = libdevice.div_rn(FP8MAX, amax)
+        scale = tl.where(scale == float("inf"), 3.4028234663852886e38, scale)
+        if POW2:
+            scale = (scale.to(tl.uint32, bitcast=True) & 0xFF800000).to(tl.float32, bitcast=True)
+        scale = tl.where(bad, 1.0, scale)
+        tl.store(ws_ptr + 2, scale)
+        tl.store(scale_inv_ptr, libdevice.rcp_rn(scale))
+
+
+@triton.jit
+def _trig_table_kernel(f_ptr, cos_ptr, sin_ptr, n, BLOCK: tl.constexpr):
+    """cos/sin with the libdevice functions TE's sincosf resolves to, once per angle."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    f = tl.load(f_ptr + offs, mask=m, other=0.0)
+    tl.store(cos_ptr + offs, libdevice.cos(f), mask=m)
+    tl.store(sin_ptr + offs, libdevice.sin(f), mask=m)
+
+
+@triton.jit
+def _rot(x, c, xr, s):
+    # fma(x, c, xr * s): matches nvcc's contraction in TE's RoPE kernels
+    return tl.fma(x, c, xr * s)
+
+
+@triton.jit
+def _rot_fwd(lo, hi, c_lo, s_lo, c_hi, s_hi):
+    # TE fused_qkv_rope_block_forward: out[d<h] = x[d]cos[d] + (-x[d+h])sin[d];
+    #                                  out[d>=h] = x[d]cos[d] + x[d-h]sin[d]; bf16 output
+    y_lo = _rot(lo, c_lo, -hi, s_lo).to(tl.bfloat16).to(tl.float32)
+    y_hi = _rot(hi, c_hi, lo, s_hi).to(tl.bfloat16).to(tl.float32)
+    return y_lo, y_hi
+
+
+@triton.jit
+def _rope_qkv_token(
+    x_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_out,
+    k_out,
+    v_out,
+    sc,
+    tok,
+    B: tl.constexpr,
+    G: tl.constexpr,
+    HQ: tl.constexpr,
+    D: tl.constexpr,
+    CAST: tl.constexpr,
+):
+    """Rotate Q/K of one (s, b) token for all heads. CAST=False returns the token's amax,
+    CAST=True stores the scaled FP8 values."""
+    W: tl.constexpr = (HQ + 2) * D
+    HD: tl.constexpr = D // 2
+    pos = tok // B
+    g = tl.arange(0, G)
+    jq = tl.arange(0, HQ)
+    dl = tl.arange(0, HD)
+    d = tl.arange(0, D)
+    tb = pos * D + dl
+    c_lo = tl.load(cos_ptr + tb)
+    s_lo = tl.load(sin_ptr + tb)
+    c_hi = tl.load(cos_ptr + tb + HD)
+    s_hi = tl.load(sin_ptr + tb + HD)
+    # Q: [g, jq, dl]; K: [g, dl]; V: [g, d]
+    row = tok * (G * W) + g * W
+    q_src = x_ptr + row[:, None, None] + jq[None, :, None] * D + dl[None, None, :]
+    k_src = x_ptr + row[:, None] + HQ * D + dl[None, :]
+    v_src = x_ptr + row[:, None] + (HQ + 1) * D + d[None, :]
+    q_lo, q_hi = _rot_fwd(
+        tl.load(q_src).to(tl.float32),
+        tl.load(q_src + HD).to(tl.float32),
+        c_lo[None, None, :],
+        s_lo[None, None, :],
+        c_hi[None, None, :],
+        s_hi[None, None, :],
+    )
+    k_lo, k_hi = _rot_fwd(
+        tl.load(k_src).to(tl.float32),
+        tl.load(k_src + HD).to(tl.float32),
+        c_lo[None, :],
+        s_lo[None, :],
+        c_hi[None, :],
+        s_hi[None, :],
+    )
+    v = tl.load(v_src).to(tl.float32)
+    if CAST:
+        q_dst = (
+            q_out
+            + tok * (G * HQ * D)
+            + g[:, None, None] * (HQ * D)
+            + jq[None, :, None] * D
+            + dl[None, None, :]
+        )
+        k_dst = k_out + tok * (G * D) + g[:, None] * D + dl[None, :]
+        v_dst = v_out + tok * (G * D) + g[:, None] * D + d[None, :]
+        ety = q_out.dtype.element_ty
+        tl.store(q_dst, (q_lo * sc).to(ety))
+        tl.store(q_dst + HD, (q_hi * sc).to(ety))
+        tl.store(k_dst, (k_lo * sc).to(ety))
+        tl.store(k_dst + HD, (k_hi * sc).to(ety))
+        tl.store(v_dst, (v * sc).to(ety))
+        return 0.0
+    else:
+        aq = tl.max(tl.max(tl.max(tl.maximum(tl.abs(q_lo), tl.abs(q_hi)), 2), 1), 0)
+        ak = tl.max(tl.max(tl.maximum(tl.abs(k_lo), tl.abs(k_hi)), 1), 0)
+        av = tl.max(tl.max(tl.abs(v), 1), 0)
+        return tl.maximum(tl.maximum(aq, ak), av)
+
+
+@triton.jit
+def _rope_qkv_quantize_kernel(
+    x_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_out,
+    k_out,
+    v_out,
+    ws_ptr,
+    scale_inv_ptr,
+    n_tok,
+    eps,
+    B: tl.constexpr,
+    G: tl.constexpr,
+    HQ: tl.constexpr,
+    D: tl.constexpr,
+    CAST: tl.constexpr,
+    FP8MAX: tl.constexpr,
+    POW2: tl.constexpr,
+    NUM_STAGES: tl.constexpr = 1,
+):
+    """CAST=False: persistent amax pass (one atomic per CTA, last CTA computes the scale).
+    CAST=True: one token per CTA, in the reverse order of the amax pass."""
+    n_prog = tl.num_programs(0)
+    pid = tl.program_id(0)
+    if CAST:
+        sc = tl.load(ws_ptr + 2)
+        _rope_qkv_token(
+            x_ptr, cos_ptr, sin_ptr, q_out, k_out, v_out, sc, n_prog - 1 - pid, B, G, HQ, D, True
+        )
+    else:
+        amax = 0.0
+        for tok in tl.range(pid, n_tok, n_prog, num_stages=NUM_STAGES):
+            a = _rope_qkv_token(
+                x_ptr, cos_ptr, sin_ptr, q_out, k_out, v_out, 1.0, tok, B, G, HQ, D, False
+            )
+            amax = tl.maximum(amax, a)
+        tl.atomic_max(ws_ptr, amax)
+        _finalize_scale(ws_ptr, scale_inv_ptr, n_prog, eps, FP8MAX, POW2)
+
+
+@triton.jit
+def _ld(ptr, m, EVEN: tl.constexpr, STREAM: tl.constexpr = False):
+    # STREAM: data read once, let it leave L2 first
+    policy: tl.constexpr = "evict_first" if STREAM else ""
+    if EVEN:
+        return tl.load(ptr, eviction_policy=policy)
+    else:
+        return tl.load(ptr, mask=m, other=0.0, eviction_policy=policy)
+
+
+@triton.jit
+def _st(ptr, x, m, EVEN: tl.constexpr):
+    if EVEN:
+        tl.store(ptr, x)
+    else:
+        tl.store(ptr, x, mask=m)
+
+
+@triton.jit
+def _rope_bwd_rows(
+    src_ptr,
+    dst_ptr,
+    cos_ptr,
+    sin_ptr,
+    tok0,
+    n_tok,
+    B: tl.constexpr,
+    BT: tl.constexpr,
+    HP: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    DST_HEAD: tl.constexpr,
+    DST_TOK: tl.constexpr,
+    DST_OFF: tl.constexpr,
+    ROTATE: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    """Rows (token t, head h) of one of grad Q/K/V [n_tok, H, D], rotated (Q, K) or copied (V),
+    to the qkv grad at dst + t * DST_TOK + (h // DST_HEAD) * W + (h % DST_HEAD) * D + DST_OFF.
+    Tokens and heads share one tile dim and cos/sin are gathered per row (L1 hits), which keeps
+    every tile in one layout and was faster than broadcasting a per-token cos/sin over heads."""
+    HD: tl.constexpr = D // 2
+    r = tl.arange(0, BT * HP)
+    t = tok0 + r // HP
+    h = r % HP
+    src = src_ptr + (t * (H * D) + h * D)[:, None]
+    W: tl.constexpr = DST_TOK // (H // DST_HEAD)
+    dst = dst_ptr + (t * DST_TOK + (h // DST_HEAD) * W + (h % DST_HEAD) * D + DST_OFF)[:, None]
+    m = ((t < n_tok) & (h < H))[:, None]
+    if ROTATE:
+        dl = tl.arange(0, HD)[None, :]
+        tb = (t // B * D)[:, None] + dl
+        x_lo = _ld(src + dl, m, EVEN, True).to(tl.float32)
+        x_hi = _ld(src + dl + HD, m, EVEN, True).to(tl.float32)
+        c_lo = _ld(cos_ptr + tb, m, EVEN)
+        s_lo = _ld(sin_ptr + tb, m, EVEN)
+        c_hi = _ld(cos_ptr + tb + HD, m, EVEN)
+        s_hi = _ld(sin_ptr + tb + HD, m, EVEN)
+        ety = dst_ptr.dtype.element_ty
+        _st(dst + dl, tl.fma(x_lo, c_lo, x_hi * s_hi).to(ety), m, EVEN)
+        _st(dst + dl + HD, tl.fma(x_hi, c_hi, x_lo * -s_lo).to(ety), m, EVEN)
+    else:
+        dd = tl.arange(0, D)[None, :]
+        _st(dst + dd, _ld(src + dd, m, EVEN, True), m, EVEN)
+
+
+@triton.jit
+def _qkv_rope_bwd_kernel(
+    gq_ptr,
+    gk_ptr,
+    gv_ptr,
+    cos_ptr,
+    sin_ptr,
+    out_ptr,
+    n_tok,
+    B: tl.constexpr,
+    G: tl.constexpr,
+    HQ: tl.constexpr,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+    GQP: tl.constexpr,
+    GP: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    """RoPE backward of BT (s, b) tokens: grads of Q [t, G*HQ, D], K and V [t, G, D] (contiguous)
+    to the grad of the QKV GEMM output [t, G, (HQ + 2) * D].
+
+    Same math as TE's fused_qkv_rope_block_backward (non-interleaved, d2 == d), in fp32:
+        out[d <  h] = g[d] * cos[d] + g[d + h] * sin[d + h]
+        out[d >= h] = g[d] * cos[d] + g[d - h] * (-sin[d - h])
+    with nvcc's contraction fma(g, cos, g_rot * sin) and a round-to-nearest cast to bf16.
+    """
+    W: tl.constexpr = (HQ + 2) * D
+    tok0 = tl.program_id(0) * BT
+    _rope_bwd_rows(
+        gq_ptr,
+        out_ptr,
+        cos_ptr,
+        sin_ptr,
+        tok0,
+        n_tok,
+        B,
+        BT,
+        GQP,
+        G * HQ,
+        D,
+        HQ,
+        G * W,
+        0,
+        True,
+        EVEN,
+    )
+    _rope_bwd_rows(
+        gk_ptr,
+        out_ptr,
+        cos_ptr,
+        sin_ptr,
+        tok0,
+        n_tok,
+        B,
+        BT,
+        GP,
+        G,
+        D,
+        1,
+        G * W,
+        HQ * D,
+        True,
+        EVEN,
+    )
+    _rope_bwd_rows(
+        gv_ptr,
+        out_ptr,
+        cos_ptr,
+        sin_ptr,
+        tok0,
+        n_tok,
+        B,
+        BT,
+        GP,
+        G,
+        D,
+        1,
+        G * W,
+        (HQ + 1) * D,
+        False,
+        EVEN,
+    )
+
+
+# One [amax, counter, scale, pad] workspace per (device, stream): the last CTA of every launch
+# re-zeroes it, but launches on different streams must not share one.
+_WORKSPACES: Dict[Tuple[int, int], torch.Tensor] = {}
+_NUM_SMS: Dict[int, int] = {}
+# (freqs, version, cos, sin) per device; holding freqs keeps its address from being reused.
+_TRIG_CACHE: Dict[int, Tuple[torch.Tensor, int, torch.Tensor, torch.Tensor]] = {}
+
+
+def _workspace(device: torch.device) -> torch.Tensor:
+    key = (device.index, torch.cuda.current_stream(device).cuda_stream)
+    ws = _WORKSPACES.get(key)
+    if ws is None:
+        ws = _WORKSPACES[key] = torch.zeros(4, dtype=torch.float32, device=device)
+    return ws
+
+
+def _trig_tables(freqs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """cos/sin of the (contiguous fp32) RoPE angles; all layers of a step share one tensor."""
+    ent = _TRIG_CACHE.get(freqs.device.index)
+    if ent is not None and ent[0] is freqs and ent[1] == freqs._version:
+        return ent[2], ent[3]
+    cos = torch.empty_like(freqs)
+    sin = torch.empty_like(freqs)
+    n = freqs.numel()
+    _trig_table_kernel[(triton.cdiv(n, 1024),)](freqs, cos, sin, n, BLOCK=1024, num_warps=4)
+    _TRIG_CACHE[freqs.device.index] = (freqs, freqs._version, cos, sin)
+    return cos, sin
+
+
+# Tokens per CTA and warps of the Triton RoPE backward.
+_BWD_TOKENS = 1
+_BWD_WARPS = 1
+
+
+def _fast_bwd_enabled() -> bool:
+    return os.getenv("MCORE_FAST_QKV_ROPE_BWD", "0") == "1"
+
+
+def _bwd_rht_amax_enabled() -> bool:
+    return HAVE_TE_RHT_AMAX and os.getenv("MCORE_FAST_QKV_ROPE_BWD_RHT_AMAX", "0") == "1"
+
+
+def qkv_rope_backward(
+    grad_q: torch.Tensor,
+    grad_k: torch.Tensor,
+    grad_v: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    split: List[int],
+) -> Optional[torch.Tensor]:
+    """Triton equivalent of ``tex.fused_qkv_rope_backward(grad_q, grad_k, grad_v, freqs, freqs,
+    split, QKVFormat["sbhd"], False, 1, 0)`` with ``cos``/``sin`` the tables of ``freqs`` from
+    ``_trig_tables``. Returns the bf16 grad ``[s, b, g, sum(split)]``, or None if unsupported."""
+    if not (
+        grad_q.dim() == 4
+        and grad_k.dim() == 4
+        and grad_v.dim() == 4
+        and grad_q.dtype == grad_k.dtype == grad_v.dtype == torch.bfloat16
+        and len(split) == 3
+        and split[1] == split[2] == grad_q.shape[3] == grad_k.shape[3] == grad_v.shape[3]
+        and split[1] % 2 == 0
+        and split[0] % split[1] == 0
+        and grad_k.shape == grad_v.shape
+        and grad_q.shape[:2] == grad_k.shape[:2]
+        and grad_q.shape[2] == grad_k.shape[2] * (split[0] // split[1])
+        and cos.dim() == 4
+        and cos.shape == sin.shape
+        and cos.shape[1] == cos.shape[2] == 1
+        and cos.shape[3] == split[1]
+        and cos.shape[0] >= grad_q.shape[0]
+        and cos.dtype == sin.dtype == torch.float32
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+    ):
+        return None
+    s, b, g, d = grad_k.shape
+    hq = split[0] // d
+    n_tok = s * b
+    if n_tok * g * sum(split) >= 2**31:
+        return None
+    out = torch.empty((s, b, g, sum(split)), dtype=grad_q.dtype, device=grad_q.device)
+    if n_tok == 0 or g == 0:
+        return out
+    bt = _BWD_TOKENS
+    gqp = triton.next_power_of_2(g * hq)
+    gp = triton.next_power_of_2(g)
+    even = n_tok % bt == 0 and gqp == g * hq and gp == g
+    _qkv_rope_bwd_kernel[(triton.cdiv(n_tok, bt),)](
+        grad_q.contiguous(),
+        grad_k.contiguous(),
+        grad_v.contiguous(),
+        cos,
+        sin,
+        out,
+        n_tok,
+        B=b,
+        G=g,
+        HQ=hq,
+        D=d,
+        BT=bt,
+        GQP=gqp,
+        GP=gp,
+        EVEN=even,
+        num_warps=_BWD_WARPS,
+    )
+    return out
+
+
+def _rope_freqs(
+    mixed_qkv: torch.Tensor, q_freqs: torch.Tensor, k_freqs: torch.Tensor, split: List[int]
+) -> Optional[torch.Tensor]:
+    """The contiguous fp32 angles if the fused kernel supports these inputs, else None."""
+    if not (
+        HAVE_TRITON
+        and HAVE_TE
+        and len(split) == 3
+        and split[1] == split[2] == _HEAD_DIM
+        and split[0] % split[1] == 0
+        and mixed_qkv.dim() == 4
+        and mixed_qkv.is_cuda
+        and mixed_qkv.dtype == torch.bfloat16
+        and mixed_qkv.is_contiguous()
+        and mixed_qkv.shape[3] == sum(split)
+        and mixed_qkv.numel() < 2**31
+        and q_freqs.data_ptr() == k_freqs.data_ptr()
+        and q_freqs.shape == k_freqs.shape
+        and q_freqs.stride() == k_freqs.stride()
+        and q_freqs.dim() == 4
+        and q_freqs.shape[1] == 1
+        and q_freqs.shape[2] == 1
+        and q_freqs.shape[3] == split[1]
+        and q_freqs.shape[0] >= mixed_qkv.shape[0]
+        and q_freqs.is_cuda
+    ):
+        return None
+    freqs = q_freqs if q_freqs.dtype == torch.float32 else q_freqs.float()
+    return freqs if freqs.is_contiguous() else freqs.contiguous()
+
+
+class _FusedQKVRoPEFP8(torch.autograd.Function):
+    """RoPE + e4m3 current-scaling quantization of Q/K/V; backward is TE's fused RoPE backward."""
+
+    @staticmethod
+    def forward(ctx, mixed_qkv, freqs, split, quantizer):
+        s, b, g, _ = mixed_qkv.shape
+        d = split[1]
+        hq = split[0] // d
+        n_tok = s * b
+        q_shape, kv_shape = (s, b, g * hq, d), (s, b, g, d)
+
+        q_fp8 = quantizer.make_empty(q_shape, dtype=mixed_qkv.dtype, device=mixed_qkv.device)
+        # K and V get their own buffers (not views of one payload) so TE infers the plain
+        # sbhd_sbhd_sbhd layout from their pointers; the scale tensor is shared with Q.
+        kv_data = [
+            torch.empty(kv_shape, dtype=torch.uint8, device=mixed_qkv.device) for _ in range(2)
+        ]
+        k_fp8 = Float8Tensor.make_like(q_fp8, data=kv_data[0], dtype=mixed_qkv.dtype)
+        v_fp8 = Float8Tensor.make_like(q_fp8, data=kv_data[1], dtype=mixed_qkv.dtype)
+
+        cos, sin = _trig_tables(freqs)
+        device = mixed_qkv.device
+        if device.index not in _NUM_SMS:
+            _NUM_SMS[device.index] = torch.cuda.get_device_properties(device).multi_processor_count
+        ws = _workspace(device)
+        fp8 = torch.float8_e4m3fn
+        common = dict(
+            B=b, G=g, HQ=hq, D=d, FP8MAX=_FP8_E4M3_MAX, POW2=bool(quantizer.force_pow_2_scales)
+        )
+        args = (
+            mixed_qkv,
+            cos,
+            sin,
+            q_fp8._data.view(fp8),
+            kv_data[0].view(fp8),
+            kv_data[1].view(fp8),
+            ws,
+            q_fp8._scale_inv,
+            n_tok,
+            float(quantizer.amax_epsilon),
+        )
+        _rope_qkv_quantize_kernel[(min(n_tok, _NUM_SMS[device.index] * _CTAS_PER_SM),)](
+            *args, CAST=False, NUM_STAGES=_AMAX_STAGES, num_warps=_AMAX_WARPS, **common
+        )
+        _rope_qkv_quantize_kernel[(n_tok,)](*args, CAST=True, num_warps=_CAST_WARPS, **common)
+
+        ctx.freqs = freqs
+        ctx.cos, ctx.sin = cos, sin
+        ctx.split = split
+        return q_fp8, k_fp8, v_fp8
+
+    @staticmethod
+    def backward(ctx, grad_q, grad_k, grad_v):
+        # torch.Tensor also has a dequantize() (it upcasts to fp32), so test for TE's type
+        grads = [
+            g.dequantize(dtype=torch.bfloat16) if isinstance(g, QuantizedTensor) else g
+            for g in (grad_q, grad_k, grad_v)
+        ]
+        if _fast_bwd_enabled():
+            grad_input = None
+            if _bwd_rht_amax_enabled():
+                grad_input = fused_qkv_rope_backward_with_rht_amax(
+                    *grads, ctx.cos, ctx.sin, ctx.split
+                )
+            if grad_input is None:
+                grad_input = qkv_rope_backward(*grads, ctx.cos, ctx.sin, ctx.split)
+            if grad_input is not None:
+                return grad_input, None, None, None
+        grad_input = tex.fused_qkv_rope_backward(
+            *[g.contiguous() for g in grads],
+            ctx.freqs,
+            ctx.freqs,
+            ctx.split,
+            QKVFormat["sbhd"],
+            False,
+            1,
+            0,
+        )
+        return grad_input, None, None, None
+
+
+def fused_qkv_rope_fp8_quantize(
+    mixed_qkv: torch.Tensor,
+    q_freqs: torch.Tensor,
+    k_freqs: torch.Tensor,
+    qkv_split_arg_list: List[int],
+    quantizer,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Rotate and FP8-quantize the QKV GEMM output, or return None for unsupported inputs.
+
+    Args:
+        mixed_qkv: bf16 ``[s, b, g, (hq + 2) * d]`` QKV GEMM output (``d == 128``).
+        q_freqs, k_freqs: RoPE angles ``[>= s, 1, 1, d]``; must be the same tensor.
+        qkv_split_arg_list: ``[hq * d, d, d]``.
+        quantizer: TE rowwise-only e4m3 ``Float8CurrentScalingQuantizer`` without amax reduction.
+
+    Returns:
+        ``Float8Tensor`` Q ``[s, b, g * hq, d]``, K and V ``[s, b, g, d]`` with a shared scale.
+        Their gradients are expected in bf16 (attention with ``bf16_backward=True``).
+    """
+    if quantizer.columnwise_usage or not quantizer.rowwise_usage:
+        return None
+    freqs = _rope_freqs(mixed_qkv, q_freqs, k_freqs, list(qkv_split_arg_list))
+    if freqs is None:
+        return None
+    return _FusedQKVRoPEFP8.apply(mixed_qkv, freqs, list(qkv_split_arg_list), quantizer)
