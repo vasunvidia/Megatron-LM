@@ -154,6 +154,29 @@ class DistributedDataParallel(_BaseDataParallel):
                     "owner_mxfp8_param_gather is not supported with: " + ", ".join(enabled)
                 )
 
+        if ddp_config.fp4_expert_param_layout:
+            unsupported = {
+                "use_distributed_optimizer=False": not ddp_config.use_distributed_optimizer,
+                "fp8_param_gather": ddp_config.fp8_param_gather,
+                "fp4_param_gather": ddp_config.fp4_param_gather,
+                "reuse_grad_buf_for_mxfp8_param_ag": ddp_config.reuse_grad_buf_for_mxfp8_param_ag,
+                "owner_mxfp8_param_gather": ddp_config.owner_mxfp8_param_gather,
+                "use_megatron_fsdp": ddp_config.use_megatron_fsdp,
+                "num_distributed_optimizer_instances > 1": (
+                    ddp_config.num_distributed_optimizer_instances > 1
+                ),
+                "grad_buffer_offload": ddp_config.grad_buffer_offload,
+                "fp4_expert_param_gather_layers_per_bucket < 0": (
+                    ddp_config.fp4_expert_param_gather_layers_per_bucket < 0
+                ),
+            }
+            enabled = [name for name, value in unsupported.items() if value]
+            if enabled:
+                raise ValueError(
+                    "fp4_expert_param_gather / fp4_expert_param_layout is not supported with: "
+                    + ", ".join(enabled)
+                )
+
         if config.moe_virtual_expert_load_balance and config.fp8:
             if not ddp_config.fp8_param_gather:
                 raise ValueError(
@@ -259,6 +282,32 @@ class DistributedDataParallel(_BaseDataParallel):
                 )
             # A layout precomputed by the caller refers to the BF16 parameter objects.
             remap_full_param_layout(full_param_layout, self.owner_mxfp8_converted)
+
+        # fp4_expert_param_gather: replace the selected per-expert BF16 weights by NVFP4
+        # parameters (storage attached by the buffers); fp4_expert_param_layout alone only tags
+        # them. Either way the expert buffer needs its shard-aligned layout, so a layout
+        # precomputed by the caller (stock rules, BF16 parameter objects) is recomputed below.
+        self.fp4_expert_converted = []
+        if self.ddp_config.fp4_expert_param_layout:
+            from .fp4_expert_param_gather import convert_params_to_fp4_expert, tag_fp4_expert_params
+
+            patterns = self.ddp_config.fp4_expert_param_name_patterns
+            if self.ddp_config.fp4_expert_param_gather:
+                self.fp4_expert_converted = convert_params_to_fp4_expert(
+                    self.module, config, patterns
+                )
+                selected = self.fp4_expert_converted
+            else:
+                selected = tag_fp4_expert_params(self.module, patterns)
+            if not selected:
+                raise ValueError(f"fp4_expert_param_gather: no parameter matches {patterns}.")
+            if full_param_layout is not None:
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "fp4_expert_param_layout: recomputing the provided param layout",
+                )
+                full_param_layout = None
 
         # Collect all trainable parameters.
         param_to_name = {}
@@ -444,6 +493,18 @@ class DistributedDataParallel(_BaseDataParallel):
                 self.expert_parallel_buffers.append(buffer)
             else:
                 self.buffers.append(buffer)
+
+        if self.ddp_config.fp4_expert_param_gather:
+            from .fp4_expert_param_gather import log_fp4_expert_summary
+
+            log_fp4_expert_summary(
+                [
+                    b.fp4_ag_state
+                    for b in self.buffers + self.expert_parallel_buffers
+                    if b.fp4_ag_state is not None
+                ],
+                self.fp4_expert_converted,
+            )
 
         if self.ddp_config.owner_mxfp8_param_gather:
             from .owner_mxfp8_param_gather import log_owner_mxfp8_summary

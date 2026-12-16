@@ -64,11 +64,21 @@ from ..dist_checkpointing.mapping import (
     get_checkpoint_parameter_id,
 )
 from ..dist_checkpointing.utils import extract_sharded_tensors_and_factories
+from ..distributed.fp4_expert_param_gather import is_fp4_expert_param
 from ..distributed.owner_mxfp8_param_gather import (
     BF16_SHADOW_ATTR,
     OwnerQuantizeRunner,
     is_owner_mxfp8_param,
 )
+
+
+def _has_bf16_shadow(param) -> bool:
+    """Owner-side quantized params (owner_mxfp8_param_gather, fp4_expert_param_gather): the BF16
+    values the optimizer reads and writes live in param_data (BF16_SHADOW_ATTR), not in the param.
+    """
+    return is_owner_mxfp8_param(param) or is_fp4_expert_param(param)
+
+
 from ..distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
     group_params_for_buffers,
@@ -247,6 +257,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     _use_flat_bucket_adam = False
     # Owner-side MXFP8 buffer states of this optimizer's buffers (owner_mxfp8_param_gather).
     _owner_mx_states = ()
+    # NVFP4 expert buffer states of this optimizer's buffers (fp4_expert_param_gather).
+    _fp4_ag_states = ()
 
     # enumerates fully reshardable optimizer formats (as opposed to formats
     # which depend on the internal optimizer buffers structure)
@@ -580,8 +592,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if model_param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
 
                     # Generate sharded model param.
-                    if is_owner_mxfp8_param(model_param):
-                        # owner_mxfp8_param_gather: the BF16 values live in param_data.
+                    if _has_bf16_shadow(model_param):
+                        # owner_mxfp8_param_gather / fp4_expert_param_gather: the BF16 values
+                        # live in param_data.
                         shard_model_param = getattr(model_param, BF16_SHADOW_ATTR).view(-1)[
                             param_range.start : param_range.end
                         ]
@@ -617,7 +630,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # precision at the beginning of training (this problem will not occur if the
                         # training is long enough or if the main params are loaded from a
                         # checkpoint).
-                        if is_owner_mxfp8_param(model_param):
+                        if _has_bf16_shadow(model_param):
                             shard_main_param = shard_model_param.clone().float()
                         elif is_nvfp4tensor(model_param) or cls._is_distopt_quantized_param(
                             model_param
@@ -729,6 +742,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Returns:
             PerBufferParamLayout with the computed mapping.
         """
+
+        if getattr(ddp_config, "fp4_expert_param_layout", False):
+            from ..distributed.fp4_expert_param_gather import (
+                compute_fp4_expert_param_layout,
+                fp4_expert_tag,
+            )
+
+            if any(fp4_expert_tag(p) is not None for p in params):
+                return compute_fp4_expert_param_layout(
+                    params, bucket_size, data_parallel_world_size, ddp_config, param_indices
+                )
 
         def _does_param_require_new_bucket(param):
             return getattr(param, "shared_embedding", False)
@@ -954,6 +978,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             buffer.owner_mx_state
             for buffer in self.buffers
             if getattr(buffer, "owner_mx_state", None) is not None
+        ]
+        self._fp4_ag_states = [
+            buffer.fp4_ag_state
+            for buffer in self.buffers
+            if getattr(buffer, "fp4_ag_state", None) is not None
         ]
         self._owner_mx_runner = OwnerQuantizeRunner(
             self._owner_mx_states,
@@ -1201,6 +1230,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             raise NotImplementedError(
                 f"DistributedOptimizer.{what}: checkpoint save/load is not supported with "
                 "DistributedDataParallelConfig.owner_mxfp8_param_gather."
+            )
+        if self._fp4_ag_states:
+            raise NotImplementedError(
+                f"DistributedOptimizer.{what}: checkpoint save/load is not supported with "
+                "DistributedDataParallelConfig.fp4_expert_param_gather."
             )
 
     def _init_owner_mx_deferred(self):
@@ -1489,17 +1523,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for bucket_group, flat_buckets in schedule:
                 for flat_bucket in flat_buckets:
                     adam(flat_bucket)
+                buckets = (
+                    bucket_group.buckets
+                    if bucket_group is not None
+                    else [flat_bucket.bucket for flat_bucket in flat_buckets]
+                )
                 if owner_mx is not None:
                     # Writes the MXFP8 planes and scales of this group's buckets, which its
                     # all-gather (below; the NCCL stream waits for this stream) sends.
-                    buckets = (
-                        bucket_group.buckets
-                        if bucket_group is not None
-                        else [flat_bucket.bucket for flat_bucket in flat_buckets]
-                    )
                     quantize.finish_buckets(
                         [bucket.owner_mx for bucket in buckets if bucket.owner_mx is not None]
                     )
+                # fp4_expert_param_gather: owner cast of this group's NVFP4 expert weights into
+                # this rank's segment, which the group's all-gather (below) sends.
+                self._fp4_ag_cast([bucket.fp4_ag for bucket in buckets])
                 # Collective: every rank dispatches every group, in the same order (also a
                 # rank without a shard in the group). The NCCL stream waits for the Adam above.
                 if (
@@ -1514,12 +1551,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             for flat_bucket in self._flat_adam_buckets:
                 adam(flat_bucket)
+            self._fp4_ag_cast([fb for state in self._fp4_ag_states for fb in state.buckets])
         if owner_mx is not None:
             quantize.finish_remaining()
         self._flat_adam_hparams.copy_(self._flat_adam_hparams_noop)
         # embedding_min_norm is rejected with the deferred step; the base hook is a no-op.
         self._post_optimizer_step()
         return True
+
+    def _fp4_ag_cast(self, fp4_buckets) -> None:
+        """Owner cast (TE NVFP4 quantize of this rank's whole expert weights from their updated
+        BF16 values) of the given FP4ExpertBuckets (None entries skipped), current stream."""
+        for fb in fp4_buckets:
+            if fb is not None:
+                fb.cast_local()
 
     def _forward_pre_hooks_enabled(self) -> bool:
         """Whether DDP's forward pre-hooks will wait on (and so own) the param all-gathers."""
@@ -4102,9 +4147,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         world_range.start : world_range.end
                     ]
 
-                    if is_owner_mxfp8_param(model_param):
-                        # owner_mxfp8_param_gather: BF16 into param_data; quantized by
-                        # owner_quantize after the step.
+                    if _has_bf16_shadow(model_param):
+                        # owner_mxfp8_param_gather / fp4_expert_param_gather: BF16 into
+                        # param_data; quantized by the owner after the step.
                         shard_model_param.data.copy_(shard_main_param)
                     elif self._is_distopt_quantized_param(model_param):
                         # FP8 params are quantized in the above "quantize_param_shard" function.
@@ -4439,8 +4484,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # Use param from state_dict to initialize main_param
                         model_param = model_param_to_state_dict_param_map[model_param]
 
-                    if is_owner_mxfp8_param(model_param):
-                        # owner_mxfp8_param_gather: the BF16 values in param_data.
+                    if _has_bf16_shadow(model_param):
+                        # owner_mxfp8_param_gather / fp4_expert_param_gather: the BF16 values in
+                        # param_data.
                         shard_model_param = getattr(model_param, BF16_SHADOW_ATTR).view(-1)[
                             param_range.start : param_range.end
                         ]
@@ -4466,6 +4512,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if state_dict is None:
             for owner_state in self._owner_mx_states:
                 owner_state.requantize_full()
+            # fp4_expert_param_gather: likewise the NVFP4 expert params (every weight, as at init).
+            for fp4_state in self._fp4_ag_states:
+                fp4_state.cast_all()
 
     def start_param_sync_for_bucket_group_subset(self) -> None:
         """Trigger ``start_param_sync`` on DistOpt-managed bucket groups only.
@@ -4520,6 +4569,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             and not (self._use_flat_bucket_adam and self.config.flat_adam_deferred_in_graph)
         ):
             self._owner_mx_runner()
+        # fp4_expert_param_gather: owner cast of this rank's NVFP4 expert weights for the next
+        # param all-gather (inside the deferred step with flat_adam_deferred_in_graph).
+        if (
+            update_successful
+            and self._fp4_ag_states
+            and not (self._use_flat_bucket_adam and self.config.flat_adam_deferred_in_graph)
+        ):
+            self._fp4_ag_cast([fb for state in self._fp4_ag_states for fb in state.buckets])
 
         should_sync_params = not self.ddp_config.overlap_param_gather and not getattr(
             self, '_defer_param_sync', False

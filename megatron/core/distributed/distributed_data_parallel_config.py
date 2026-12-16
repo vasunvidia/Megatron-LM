@@ -165,6 +165,42 @@ class DistributedDataParallelConfig:
        instead of launching it from Python every step. The band-exchange collective stays eager
        (no NCCL work is captured)."""
 
+    fp4_expert_param_gather: bool = False
+    """If true (distributed optimizer only, NVFP4 recipe), the per-expert MoE weights selected by
+       `fp4_expert_param_name_patterns` become NVFP4 parameters when DDP is built: the expert
+       buffer gets a layout in which every data-parallel shard holds whole weights
+       (`fp4_expert_param_layout`), each rank casts the weights of its shards with the recipe's
+       2D weight quantizer right after the optimizer has updated them (bitwise the forward pass's
+       weight cast), and the param all-gather of those buckets moves the NVFP4 data, E4M3 scales
+       and amaxes (one flat buffer per bucket, 1.125 bytes per element) instead of BF16. The
+       forward/backward passes use the NVFP4 parameters as they are. No checkpoint save/load.
+       See megatron/core/distributed/fp4_expert_param_gather.py."""
+
+    fp4_expert_param_gather_batched_cast: bool = False
+    """With `fp4_expert_param_gather`, cast the weights an owner rank holds with Transformer Engine's
+       grouped 2D NVFP4 quantize (``tex.split_quantize`` into the existing NVFP4 tensors: one grouped
+       amax and one cast launch per run of same-shape weights) instead of one quantize per weight.
+       At construction the grouped cast is compared bitwise with the per-weight cast on every bucket
+       and a bucket that differs, or a Transformer Engine without the grouped 2D cast, keeps the
+       per-weight cast. Same bytes either way."""
+
+    fp4_expert_param_layout: bool = False
+    """If true, only the shard-aligned expert-weight layout of `fp4_expert_param_gather` (whole
+       weights per shard, expert weights in buckets of their own); params stay BF16 and gather in
+       BF16. Implied by `fp4_expert_param_gather`. Same buckets, shards, reduce-scatter and grad
+       norm partials as with the gather, i.e. its bitwise reference."""
+
+    fp4_expert_param_name_patterns: Tuple[str, ...] = (
+        "*.mlp.experts.linear_fc1.weight*",
+        "*.mlp.experts.linear_fc2.weight*",
+    )
+    """fnmatch patterns of the per-expert weights (``linear_fc{1,2}.weight<i>`` of a grouped
+       linear with per-expert weights) handled by `fp4_expert_param_gather`."""
+
+    fp4_expert_param_gather_layers_per_bucket: int = 0
+    """MoE layers per expert bucket with `fp4_expert_param_layout`; 0 = the smallest count whose
+       data-parallel shards hold whole weights (1 at DP8, 2 at DP64 for GPT-OSS)."""
+
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""
 
@@ -419,6 +455,8 @@ class DistributedDataParallelConfig:
             self.fsdp_double_buffer = True
         if self.use_megatron_fsdp and self.megatron_fsdp_version == 1 and self.nccl_ub:
             self.fsdp_double_buffer = True
+        if self.fp4_expert_param_gather:
+            self.fp4_expert_param_layout = True
 
     def validate(self) -> None:
         """Check user settings without mutation, including edits after construction.

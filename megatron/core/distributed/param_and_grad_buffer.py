@@ -41,6 +41,7 @@ from ..fp8_utils import (
 from ..optimizer.param_layout import pad_bucket_end, pad_param_start
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
+from .fp4_expert_param_gather import fp4_expert_tag, is_fp4_expert_param
 from .owner_mxfp8_param_gather import is_owner_mxfp8_param
 from .param_gather import (
     _compact_param_gather_uses_grad_buffer,
@@ -158,6 +159,8 @@ class _ParamAndGradBucket:
 
         # owner_mxfp8_param_gather: per-bucket state (set by the buffer), None otherwise.
         self.owner_mx = None
+        # fp4_expert_param_gather: FP4ExpertBucket of a bucket of NVFP4 expert weights, else None.
+        self.fp4_ag = None
 
         # Layer-wise optimizer attributes for async param gather.
         self.layerwise_params_list = None
@@ -441,7 +444,7 @@ class _ParamAndGradBucketGroup:
         # Inference packing may redirect plain parameters into serving buffers.
         # Copy only after all-gather: each optimizer rank updates just a shard.
         for bucket in self.buckets:
-            if bucket.owner_mx is not None:
+            if bucket.owner_mx is not None or bucket.fp4_ag is not None:
                 continue
             for param in bucket.params:
                 if _param_uses_quantized_storage(param) or is_grouped_tensor(param):
@@ -493,7 +496,11 @@ class _ParamAndGradBucketGroup:
         quantized_params = []
         for bucket in self.buckets:
             for param in bucket.params:
-                if _param_uses_quantized_storage(param) and not is_owner_mxfp8_param(param):
+                if (
+                    _param_uses_quantized_storage(param)
+                    and not is_owner_mxfp8_param(param)
+                    and not is_fp4_expert_param(param)
+                ):
                     quantized_params.append(param)
         if len(quantized_params) > 0:
             post_all_gather_processing(quantized_params)
@@ -603,6 +610,13 @@ class _ParamAndGradBucketGroup:
             group = self.intra_distributed_optimizer_instance_group
             with _coalescing_manager(group, async_ops=async_op) as cm:
                 for idx, bucket in enumerate(self.buckets):
+                    if bucket.fp4_ag is not None:
+                        # fp4_expert_param_gather: this rank's segment (NVFP4 data, E4M3 scales
+                        # and amaxes of the weights in its shard) into the flat bucket buffer.
+                        dist_all_gather_func(
+                            bucket.fp4_ag.full, bucket.fp4_ag.local, group=group, async_op=async_op
+                        )
+                        continue
                     if bucket.owner_mx is not None:
                         # owner_mxfp8_param_gather: MXFP8 data planes (2 x 1 byte per element,
                         # the bytes of the BF16 all-gather) and E8M0 scale planes (2 x 1/16).
@@ -1021,7 +1035,12 @@ def group_params_for_buffers(
         param_dtype = param.dtype
         # Owner-side MXFP8 params keep the BF16 buffer (and so the BF16 layout): their MXFP8 bytes
         # live in separate planes and the BF16 buffer holds the optimizer output.
-        if _param_uses_quantized_storage(param) and not is_owner_mxfp8_param(param):
+        # NVFP4 expert params (fp4_expert_param_gather) likewise keep the BF16 buffer.
+        if (
+            _param_uses_quantized_storage(param)
+            and not is_owner_mxfp8_param(param)
+            and not is_fp4_expert_param(param)
+        ):
             param_dtype = torch.uint8
         grad_dtype = torch.float if grad_reduce_in_fp32 else param.dtype
         is_expert_parallel = not getattr(param, 'allreduce', True)
@@ -1034,7 +1053,10 @@ def group_params_for_buffers(
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            is_nvfp4=is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param),
+            # NVFP4 expert params of fp4_expert_param_gather keep the BF16 buffer of the other
+            # params (their NVFP4 bytes travel in their own flat bucket buffer).
+            is_nvfp4=(is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param))
+            and not is_fp4_expert_param(param),
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1209,6 +1231,19 @@ class _ParamAndGradBuffer:
         self.num_optimizer_shards = param_layout.num_optimizer_shards
         per_bucket_numel_unpadded = param_layout.per_bucket_numel_unpadded
 
+        # fp4_expert_param_layout may merge the expert weights of several layers into one bucket
+        # placed after the params between them: walk the params in buffer-offset order (the
+        # bucket loop below walks params_with_names[::-1] and expects consecutive bucket ids).
+        if any(fp4_expert_tag(p) is not None for p in self.params):
+            order = sorted(
+                range(len(params_with_names)),
+                key=lambda i: -self.param_index_map[params_with_names[i][0]][0],
+            )
+            params_with_names = [params_with_names[i] for i in order]
+            if len(self.param_indices) == len(order):
+                self.param_indices = [self.param_indices[i] for i in order]
+            self.params = [param for (param, _) in params_with_names]
+
         # Check if this buffer contains NVFP4 params.
         #
         # NVFP4 uses a dual-buffer layout: the param buffer stores packed bytes (half the
@@ -1231,7 +1266,8 @@ class _ParamAndGradBuffer:
         # the already-computed layout and halving numel for NVFP4 tensors.
         #
         self.has_nvfp4_params = any(
-            is_nvfp4tensor(p) or is_grouped_nvfp4tensor(p) for p in self.params
+            (is_nvfp4tensor(p) or is_grouped_nvfp4tensor(p)) and not is_fp4_expert_param(p)
+            for p in self.params
         )
         self.nvfp4_packed_param_index_map = None
         self.nvfp4_packed_bucket_indices = None
@@ -1517,6 +1553,15 @@ class _ParamAndGradBuffer:
             if is_owner_mxfp8_param(param):
                 # Owner-side MXFP8: OwnerMXFP8BufferState (below) attaches the MXFP8 storage.
                 pass
+            elif is_fp4_expert_param(param):
+                # NVFP4 expert weight: its BF16 values in param_data (the optimizer output);
+                # FP4ExpertBufferState (below) attaches the NVFP4 storage.
+                from .fp4_expert_param_gather import attach_bf16_storage
+
+                attach_bf16_storage(
+                    param,
+                    self._get(param.data.shape, param_start_index, buffer_type=BufferType.PARAM),
+                )
             elif self.owner_mx_buffer:
                 # BF16 param of an owner-MXFP8 buffer: own storage (param_data is the grad buffer).
                 offset = self.owner_bf16_offsets[param]
@@ -1686,6 +1731,17 @@ class _ParamAndGradBuffer:
             from .owner_mxfp8_param_gather import OwnerMXFP8BufferState
 
             self.owner_mx_state = OwnerMXFP8BufferState(self, mem_alloc_context)
+
+        self.fp4_ag_state = None
+        if any(is_fp4_expert_param(p) for p in self.params):
+            from .fp4_expert_param_gather import FP4ExpertBufferState
+
+            self.fp4_ag_state = FP4ExpertBufferState(
+                self,
+                mem_alloc_context,
+                next(p for p in self.params if is_fp4_expert_param(p))._quantizer.copy(),
+                getattr(self.ddp_config, "fp4_expert_param_gather_batched_cast", False),
+            )
         # Log buckets for all PP stages.
         if logger.isEnabledFor(logging.INFO) and self.is_buffer_log_rank:
             log_strs = []
