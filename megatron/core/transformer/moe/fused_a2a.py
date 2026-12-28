@@ -971,9 +971,10 @@ def _group_quantize_rows(x, row_to_token, tokens_per_expert, columnwise):
     local expert. Bitwise equal to tex.group_quantize of the gathered bf16 rows.
     '''
     import transformer_engine_torch as tex
+    from transformer_engine.pytorch import DType
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=columnwise)
+    quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=columnwise)
     quantizer.optimize_for_gemm = True
     quantizer.internal = False  # a GroupedTensor (a torch.Tensor), so it can flow through autograd
     return tex.group_quantize(

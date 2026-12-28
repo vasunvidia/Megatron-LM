@@ -1817,9 +1817,10 @@ def is_te_row_gather_group_quantize_available():
 def _mxfp8_group_quantize(rows, tokens_per_expert, columnwise=True):
     """What the TE fused grouped MLP does with bf16 dispatched rows."""
     import transformer_engine_torch as tex
+    from transformer_engine.pytorch import DType
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=columnwise)
+    quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=columnwise)
     quantizer.optimize_for_gemm = True
     quantizer.internal = True
     return tex.group_quantize(
