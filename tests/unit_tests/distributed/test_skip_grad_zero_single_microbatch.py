@@ -261,7 +261,8 @@ class TestSkipGradZeroSingleMicrobatch:
             assert torch.count_nonzero(buffer.grad_data) == 0
 
     def test_hook_overwrites_first_and_adds_later(self):
-        """The first gradient of an iteration overwrites main_grad, later ones add to it."""
+        """For a gradient autograd produces, the first one of an iteration overwrites main_grad
+        and later ones add to it (see test_second_fused_write_raises for fused producers)."""
         _init_microbatches(1)
         model = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16, device="cuda")
         config = TransformerConfig(num_attention_heads=1, num_layers=1)
@@ -289,6 +290,65 @@ class TestSkipGradZeroSingleMicrobatch:
         model.weight.main_grad.fill_(float("nan"))
         ddp.zero_grad_buffer()
         assert torch.isnan(model.weight.main_grad).all()
+
+    def test_second_fused_write_raises(self):
+        """A fused weight-gradient GEMM overwrites main_grad on every write: a second backward
+        pass that reaches its parameter in one iteration raises instead of dropping a gradient."""
+        import transformer_engine.pytorch as te_pytorch
+
+        _init_microbatches(1)
+        model = te_pytorch.Linear(
+            64, 64, bias=False, params_dtype=torch.bfloat16, fuse_wgrad_accumulation=True
+        )
+        config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ddp_config = DistributedDataParallelConfig(skip_grad_zero_single_microbatch=True)
+        ddp = DistributedDataParallel(config, ddp_config, model)
+        x = torch.randn(8, 64, dtype=torch.bfloat16, device="cuda")
+        for _ in range(2):  # the first iteration engages, the second skips the zero fill
+            ddp.zero_grad_buffer()
+            ddp(x).float().sum().backward()
+            ddp.finish_grad_sync()
+        assert ddp._overwrite_main_grad
+        assert model.weight.grad_added_to_main_grad
+        ddp.zero_grad_buffer()
+        ddp(x).float().sum().backward()
+        with pytest.raises(RuntimeError, match="second backward pass"):
+            ddp(x).float().sum().backward()
+
+    def test_shared_weight_keeps_zero_fill(self):
+        """A weight owned by two modules gets one gradient write per use, which overwriting
+        GEMMs would drop: the zero fill stays."""
+        _init_microbatches(1)
+        model = torch.nn.Sequential(
+            torch.nn.Linear(64, 64, bias=False), torch.nn.Linear(64, 64, bias=False)
+        ).to(device="cuda", dtype=torch.bfloat16)
+        model[1].weight = model[0].weight
+        config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ddp_config = DistributedDataParallelConfig(skip_grad_zero_single_microbatch=True)
+        ddp = DistributedDataParallel(config, ddp_config, model)
+        for _ in range(2):
+            model[0].weight.main_grad.fill_(float("nan"))
+            ddp.zero_grad_buffer()
+            assert not ddp._overwrite_main_grad
+            assert torch.count_nonzero(model[0].weight.main_grad) == 0
+        assert "owned by several modules" in ddp._overwrite_main_grad_config_reason
+
+    def test_te_fusible_op_alias_engages(self):
+        """A Transformer Engine fusible op that aliases a module's weight (as the MoE fused
+        grouped MLP does) runs in its place: the weight is not shared and the option engages."""
+        import transformer_engine.pytorch as te_pytorch
+
+        _init_microbatches(1)
+        linear = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16, device="cuda")
+        op = te_pytorch.ops.BasicLinear(64, 64, device="cuda", dtype=torch.bfloat16)
+        op.register_parameter("weight", linear.weight)
+        model = torch.nn.ModuleDict({"linear": linear, "fused": te_pytorch.ops.Sequential(op)})
+        config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        ddp_config = DistributedDataParallelConfig(skip_grad_zero_single_microbatch=True)
+        ddp = DistributedDataParallel(config, ddp_config, model)
+        assert ddp._shared_params_with_grad() == []
+        ddp.zero_grad_buffer()
+        assert ddp._overwrite_main_grad
 
     def test_missing_gradient_raises(self):
         """A parameter without a gradient would keep a stale main_grad: finish_grad_sync raises."""

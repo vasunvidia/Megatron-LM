@@ -669,6 +669,20 @@ class DistributedDataParallel(_BaseDataParallel):
                         "i.e. with more than one micro-batch in this iteration, while the grad "
                         "buffer is not zero-filled and fused weight gradients overwrite main_grad."
                     )
+                if (
+                    self._overwrite_main_grad
+                    and param in self._main_grad_written
+                    and param.grad_added_to_main_grad
+                ):
+                    # A fused weight-gradient GEMM wrote main_grad, and a second backward pass
+                    # of this iteration reached the parameter again. Transformer Engine's GEMM
+                    # overwrites main_grad on every write, so the earlier gradient may be lost.
+                    raise RuntimeError(
+                        "skip_grad_zero_single_microbatch: a fused weight gradient of a parameter "
+                        f"of shape {tuple(param.shape)} was produced by a second backward pass in "
+                        "this iteration; fused weight gradients overwrite main_grad, so they must "
+                        "be produced once per iteration."
+                    )
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
@@ -871,7 +885,36 @@ class DistributedDataParallel(_BaseDataParallel):
                 return "a weight shared through zero_out_wgrad"
             if getattr(param, 'is_gtp_weight_remat', False):
                 return "GTP weight rematerialization"
+        shared = self._shared_params_with_grad()
+        if shared:
+            return f"weights owned by several modules get one gradient write per use: {shared[0]}"
         return None
+
+    def _shared_params_with_grad(self) -> list:
+        """Names of the parameters with a gradient that more than one module owns.
+
+        Each use of such a weight writes its gradient, and Transformer Engine's fused
+        weight-gradient GEMMs overwrite main_grad, so all but the last write would be lost.
+        Transformer Engine's fusible ops are skipped: they alias the parameters of the Megatron
+        module that builds them (the MoE fused grouped MLP) and run in its place. A module
+        registered under several names counts once. A weight passed to a module's forward
+        instead of owned by it (the tied output layer) is not seen here; Megatron's own
+        fused path zeroes before its first write and accumulates afterwards.
+        """
+        try:
+            from transformer_engine.pytorch.ops import FusibleOperation
+        except ImportError:
+            FusibleOperation = ()
+        params = set(self.params_with_grad)
+        owners = {}
+        for module_name, module in self.module.named_modules(remove_duplicate=False):
+            if isinstance(module, FusibleOperation):
+                continue
+            for name, param in module.named_parameters(recurse=False):
+                if param in params:
+                    names = owners.setdefault(param, {})
+                    names.setdefault((id(module), name), f"{module_name}.{name}".lstrip('.'))
+        return [" and ".join(names.values()) for names in owners.values() if len(names) > 1]
 
     def _update_overwrite_main_grad(self) -> bool:
         """Engage or release `overwrite_main_grad` for the coming iteration.
