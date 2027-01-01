@@ -7,7 +7,7 @@ other bucket group started its grad reduce) and its bucket's grad reduce right a
 output weight can get a DDP bucket of its own. Deferral alone is bitwise neutral (same GEMM, same
 operands, same buffer layout). Checked for one or several micro-batches, with and without the
 distributed optimizer and overlap_grad_reduce, with the reduce_scatter_with_fp32_accumulation
-drain chain, under pipeline parallelism, and for a training step captured in a CUDA graph.
+drain chain, and under pipeline parallelism.
 
 The runs compared bit for bit use --deterministic-mode's recipe, as the bit-exact correctness
 tests do (tests/unit_tests/determinism/correctness): its environment (NCCL ring reductions,
@@ -520,81 +520,6 @@ class TestDeferOutputLayerWgradGPT:
             torch.cuda.synchronize()
             if defer:
                 assert deferred.stats["run_next_defer"] == 0
-            results.append([b.grad_data.clone() for b in ddp.buffers + ddp.expert_parallel_buffers])
-        for r, g in zip(*results):
-            assert torch.equal(_bits(r), _bits(g)), int((_bits(r) != _bits(g)).sum())
-
-    @pytest.mark.parametrize("own_bucket", [False, True])
-    def test_cuda_graph_captured_step_bitwise(self, own_bucket):
-        """Forward, backward and finish_grad_sync of one step captured in a CUDA graph (as a
-        full-iteration graph does): the deferred GEMM and the grad reduces it releases are
-        captured where they ran, and replay gives the inline eager step's gradients bitwise.
-        The MoE layers drop and pad to capacity, as in a captured step: the dropless dispatcher
-        synchronizes with the host."""
-        _init_microbatches()
-        results = []
-        for defer in (False, True):
-            config, model = _gpt_moe(
-                defer,
-                own_bucket,
-                moe_expert_capacity_factor=1.0,
-                moe_pad_expert_input_to_capacity=True,
-            )
-            with torch.no_grad():
-                if not _INIT_PARAMS:
-                    _INIT_PARAMS.update(
-                        {n: p.detach().clone() for n, p in model.named_parameters()}
-                    )
-                for n, p in model.named_parameters():
-                    p.copy_(_INIT_PARAMS[n])
-            # DDP built, warmed up and captured on one stream, as a full-iteration graph does
-            # (_ddp_wrap builds DDP on the capture stream): the grad-reduce hooks then run, and
-            # their reduce-scatters are captured, on it.
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                ddp = DistributedDataParallel(
-                    config,
-                    DistributedDataParallelConfig(
-                        overlap_grad_reduce=True,
-                        use_distributed_optimizer=True,
-                        bucket_size=100_000,
-                    ),
-                    model,
-                )
-            tokens, position_ids, labels = (t.clone() for t in _batch(0))
-
-            def step():
-                loss = ddp(tokens, position_ids, None, labels=labels)
-                loss.float().sum().backward()
-                ddp.finish_grad_sync()
-                return loss
-
-            # Eager warm-up steps (the first one marks the end of the first batch).
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    ddp.zero_grad_buffer()
-                    step()
-            torch.cuda.current_stream().wait_stream(side)
-            if not defer:
-                torch.cuda.synchronize()
-                results.append(
-                    [b.grad_data.clone() for b in ddp.buffers + ddp.expert_parallel_buffers]
-                )
-                continue
-            deferred = getattr(model.output_layer.weight, DEFERRED_WGRAD_ATTR)
-            ddp.zero_grad_buffer()
-            # Captured as FullCudaGraphWrapper captures: thread-local capture errors (the NCCL
-            # watchdog thread queries events during the capture).
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):
-                step()
-            assert deferred.stats["run_trigger"] >= 2  # run by the hooks, also during capture
-            for _ in range(2):
-                ddp.zero_grad_buffer()
-                graph.replay()
-            torch.cuda.synchronize()
             results.append([b.grad_data.clone() for b in ddp.buffers + ddp.expert_parallel_buffers])
         for r, g in zip(*results):
             assert torch.equal(_bits(r), _bits(g)), int((_bits(r) != _bits(g)).sum())

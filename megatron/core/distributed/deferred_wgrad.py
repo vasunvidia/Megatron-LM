@@ -26,8 +26,7 @@ Protocol (one ``DeferredWeightGrad`` per parameter, stored as ``param.deferred_w
   each runs before the next micro-batch stashes its own).
 
 The same GEMM on the same operands into the same ``main_grad``, only later: bitwise identical
-gradients. All of it is host-side Python in the backward pass and ``finish_grad_sync``, so a
-full-iteration CUDA graph captures the GEMM where it ran during the capture.
+gradients.
 """
 
 import logging
