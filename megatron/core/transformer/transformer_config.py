@@ -863,6 +863,18 @@ class TransformerConfig(ModelParallelConfig):
     fp8_recipe_attrs: Optional[Dict[str, Any]] = None
     """Attributes to set in the FP8 recipe."""
 
+    fp8_output_proj_fprop_only: bool = False
+    """If True, run only the forward GEMM of the GPT LM-head output projection in MXFP8 (E4M3,
+    1x32 block scales, Transformer Engine) and keep its backward exactly the high-precision
+    ``tensor_parallel.ColumnParallelLinear`` backward: the same dgrad and wgrad GEMMs on the
+    same saved operands, the same gradient accumulation fusion into ``main_grad`` and the same
+    tensor/sequence-parallel communication. Unlike ``fp8_output_proj`` (forward and backward in
+    MXFP8 through a TE linear) the gradients therefore do not depend on the forward's precision.
+    Requires fp8 set with fp8_recipe='mxfp8'; mutually exclusive with ``fp8_output_proj``. The
+    output layer must have no bias and no generalized tensor parallelism, and hidden_size and
+    the per-partition vocabulary size must be multiples of 32; a GEMM whose token count is not
+    a multiple of 32 runs in high precision (warned once)."""
+
     fp8_dot_product_attention: bool = False
     """When set to True, use the FP8 implementation of Dot Product Attention."""
 
@@ -2942,6 +2954,20 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "cross_entropy_mxfp8_grad does not support use_mup: the MuP logit scaling "
                     "between the LM head and the loss would take the MXFP8 gradient."
+                )
+
+        if self.fp8_output_proj_fprop_only:
+            if not self.fp8:
+                raise ValueError("fp8_output_proj_fprop_only must be used together with fp8 mode.")
+            if self.fp8_recipe != Fp8Recipe.mxfp8:
+                raise ValueError(
+                    "fp8_output_proj_fprop_only requires fp8_recipe='mxfp8', got "
+                    f"'{self.fp8_recipe}'."
+                )
+            if self.fp8_output_proj:
+                raise ValueError(
+                    "fp8_output_proj_fprop_only and fp8_output_proj are mutually exclusive "
+                    "(MXFP8 forward GEMM only vs. MXFP8 forward and backward)."
                 )
 
         # FP4 validation

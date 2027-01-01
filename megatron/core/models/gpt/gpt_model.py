@@ -362,11 +362,14 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 self.embedding_activation_buffer = None
                 self.grad_output_buffer = None
 
-            output_layer_cls = (
-                TELMHeadColumnParallelLinear
-                if is_mxfp8_output_proj_active(config)
-                else tensor_parallel.ColumnParallelLinear
-            )
+            output_layer_kwargs = {}
+            if is_mxfp8_output_proj_active(config):
+                output_layer_cls = TELMHeadColumnParallelLinear
+            else:
+                output_layer_cls = tensor_parallel.ColumnParallelLinear
+                if getattr(config, "fp8_output_proj_fprop_only", False):
+                    # MXFP8 forward GEMM; the BF16 ColumnParallelLinear backward is kept.
+                    output_layer_kwargs["mxfp8_fprop"] = True
             self.output_layer = output_layer_cls(
                 config.hidden_size,
                 self.vocab_size,
@@ -386,6 +389,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 tp_group=self.pg_collection.tp,
                 pg_collection=self.pg_collection,
                 output_dtype=self.logit_dtype,
+                **output_layer_kwargs,
             )
             if config.cross_entropy_mxfp8_grad and isinstance(
                 self.output_layer, TELMHeadColumnParallelLinear

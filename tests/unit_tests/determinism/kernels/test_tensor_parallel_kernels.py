@@ -55,6 +55,12 @@ from tests.unit_tests.test_utilities import Utils
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 HAVE_WGRAD_ACCUM_EXT = importlib.util.find_spec("fused_weight_gradient_mlp_cuda") is not None
+try:
+    from transformer_engine.pytorch.quantization import check_mxfp8_support
+
+    HAVE_MXFP8 = torch.cuda.is_available() and bool(check_mxfp8_support()[0])
+except ImportError:
+    HAVE_MXFP8 = False
 HAVE_SCALED_SOFTMAX_EXT = importlib.util.find_spec("scaled_masked_softmax_cuda") is not None and (
     importlib.util.find_spec("scaled_upper_triang_masked_softmax_cuda") is not None
 )
@@ -349,6 +355,48 @@ class TestTensorParallelLayers:
             what=f"column linear[bf16 input, fp32 output, bias={bias}]",
         )
         assert outputs["out[0]"].dtype is torch.float32
+
+    @pytest.mark.skipif(
+        te_general_gemm is None or not HAVE_MXFP8, reason="needs TE MXFP8 GEMMs (SM >= 10)"
+    )
+    @pytest.mark.parametrize(
+        "grad_accum_fusion",
+        [
+            False,
+            pytest.param(
+                True,
+                marks=pytest.mark.skipif(
+                    not HAVE_WGRAD_ACCUM_EXT, reason="apex fused_weight_gradient_mlp_cuda missing"
+                ),
+            ),
+        ],
+    )
+    @pytest.mark.single_rank
+    def test_column_parallel_linear_mxfp8_fprop_replays(self, grad_accum_fusion):
+        """Replay the MXFP8 forward GEMM (both operands quantized on the fly) of the LM head
+        under fp8_output_proj_fprop_only, with its high-precision backward."""
+        seeded()
+        config = _config(
+            hidden_size=512, num_attention_heads=8, gradient_accumulation_fusion=grad_accum_fusion
+        )
+        module = ColumnParallelLinear(
+            512,
+            4096,
+            config=config,
+            init_method=init_method_normal(0.02),
+            bias=False,
+            mxfp8_fprop=True,
+        ).cuda()
+        if grad_accum_fusion:
+            module.weight.main_grad = torch.zeros_like(module.weight, dtype=torch.float32)
+        x = torch.randn(2048, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        assert_module_replays_bit_exact(
+            module,
+            (x,),
+            replays=3,
+            contention=True,
+            what=f"column linear[mxfp8 fprop, fusion={grad_accum_fusion}]",
+        )
 
 
 # --- apex fused layer norm ------------------------------------------------------------------
