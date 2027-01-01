@@ -21,6 +21,7 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import trace_fn as _otel_trace_fn
 
 from .data_parallel_base import _BaseDataParallel
+from .deferred_wgrad import DEFERRED_WGRAD_ATTR
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
 
@@ -459,11 +460,15 @@ class DistributedDataParallel(_BaseDataParallel):
         # Grad-reduce dispatches happen in forward order of bucket_groups during backward (buckets
         # closer to the output finish their gradients first), so bucket_groups[i]'s immediate
         # predecessor in dispatch order is bucket_groups[i-1].
+        # Kept for _setup_deferred_wgrads, which re-links the chain around deferred bucket groups
+        # (None: no chain).
+        self._grad_reduce_drain_distance = None
         if (
             self.ddp_config.overlap_grad_reduce
             and self.ddp_config.reduce_scatter_with_fp32_accumulation
             and self.ddp_config.num_distributed_optimizer_instances == 1
         ):
+            self._grad_reduce_drain_distance = 1
             for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
                 for i in range(1, len(bucket_groups)):
                     bucket_groups[i].previous_grad_reduce_bucket_group = bucket_groups[i - 1]
@@ -587,6 +592,8 @@ class DistributedDataParallel(_BaseDataParallel):
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
+
+        self._setup_deferred_wgrads()
 
     def _check_param_gather_order_agrees(self):
         """Check that all ranks of each data-parallel group use the same param gather order.
@@ -723,12 +730,120 @@ class DistributedDataParallel(_BaseDataParallel):
                     param.main_grad.add_(param.grad.data)
                 param.grad = None
 
-                if self.ddp_config.overlap_grad_reduce:
-                    self.param_to_bucket_group[param].register_grad_ready(
-                        param, self.force_all_reduce
+                deferred_wgrads = getattr(self, '_deferred_wgrads', None)
+                deferred = deferred_wgrads.get(param) if deferred_wgrads else None
+                if deferred is not None and deferred.pending:
+                    # TransformerConfig.defer_output_layer_wgrad: the weight-gradient GEMM has
+                    # not run yet; its bucket may start its grad reduce only after it.
+                    deferred.withhold_grad_ready(
+                        lambda: (
+                            self._register_grad_ready(param)
+                            if self.ddp_config.overlap_grad_reduce
+                            else None
+                        )
                     )
+                elif self.ddp_config.overlap_grad_reduce:
+                    self._register_grad_ready(param)
+                    if deferred_wgrads:
+                        self._maybe_run_deferred_wgrads(self.param_to_bucket_group[param])
 
         return hook
+
+    def _register_grad_ready(self, param: torch.nn.Parameter):
+        self.param_to_bucket_group[param].register_grad_ready(param, self.force_all_reduce)
+
+    def _setup_deferred_wgrads(self):
+        """TransformerConfig.defer_output_layer_wgrad: engage the DeferredWeightGrad of every
+        parameter this DDP owns that carries one (megatron.core.distributed.deferred_wgrad)."""
+        # param -> DeferredWeightGrad
+        self._deferred_wgrads = {}
+        self._groups_without_deferred_wgrad = []
+        self._deferred_wgrad_groups = []
+        self._deferred_wgrad_log_steps = 0
+        for param in self.module.parameters():
+            deferred = getattr(param, DEFERRED_WGRAD_ATTR, None)
+            if deferred is None or not param.requires_grad:
+                continue
+            if param not in self.param_to_bucket_group:
+                continue
+            if self.ddp_config.delay_wgrad_compute and getattr(
+                param, 'skip_backward_post_hook', False
+            ):
+                raise ValueError(
+                    "defer_output_layer_wgrad: the deferred parameter's grad hook is run by "
+                    "delay_wgrad_compute's backward_dw (not supported together)."
+                )
+            if getattr(param, 'is_gtp_weight_remat', False):
+                raise ValueError(
+                    "defer_output_layer_wgrad does not support generalized tensor parallelism."
+                )
+            deferred.attached = True
+            self._deferred_wgrads[param] = deferred
+        if not self._deferred_wgrads:
+            return
+        deferred_groups = {id(self.param_to_bucket_group[p]) for p in self._deferred_wgrads}
+        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+            if id(bucket_group) in deferred_groups:
+                self._deferred_wgrad_groups.append(bucket_group)
+            else:
+                self._groups_without_deferred_wgrad.append(bucket_group)
+        if getattr(self, '_grad_reduce_drain_distance', None) is not None:
+            self._relink_grad_reduce_chains_for_deferred_wgrads(deferred_groups)
+        names = {param: name for name, param in self.module.named_parameters()}
+        groups = self.bucket_groups + self.expert_parallel_bucket_groups
+        for param, deferred in self._deferred_wgrads.items():
+            group = self.param_to_bucket_group[param]
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"defer_output_layer_wgrad: weight-gradient GEMM of {names.get(param, '?')} "
+                f"deferred to the end of the backward pass; its bucket group "
+                f"{groups.index(group)} of {len(groups)} ({len(group.params)} params, "
+                f"{sum(b.grad_data.numel() for b in group.buckets)} elements) starts its grad "
+                f"reduce after the GEMM, which runs once the other {len(groups) - 1} bucket "
+                "groups started theirs",
+            )
+
+    def _relink_grad_reduce_chains_for_deferred_wgrads(self, deferred_groups):
+        """With a grad reduce drain chain (reduce_scatter_with_fp32_accumulation)
+        a bucket group holding a deferred parameter starts its grad reduce after every other group
+        of its chain, not in bucket order: link each chain in that dispatch order (the other groups
+        in bucket order, then the deferred ones), so the drain distance holds around them too and
+        no group is dispatched before its linked predecessor."""
+        distance = self._grad_reduce_drain_distance
+        relinked = 0
+        for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
+            late = [g for g in bucket_groups if id(g) in deferred_groups]
+            if not late:
+                continue
+            order = [g for g in bucket_groups if id(g) not in deferred_groups] + late
+            for group in bucket_groups:
+                group.previous_grad_reduce_bucket_group = None
+            for i in range(distance, len(order)):
+                order[i].previous_grad_reduce_bucket_group = order[i - distance]
+            relinked += 1
+        log_single_rank(
+            logger,
+            logging.INFO,
+            f"defer_output_layer_wgrad: grad reduce drain chain (distance {distance}) re-linked in "
+            f"dispatch order with the deferred bucket groups last ({relinked} chain(s))",
+        )
+
+    def _maybe_run_deferred_wgrads(self, bucket_group):
+        """Run the pending deferred weight-gradient GEMMs once every bucket group without a
+        deferred parameter has started its grad reduce (the end of the backward pass)."""
+        if bucket_group.grad_reduce_handle is None and not bucket_group.grad_reduce_finished:
+            return  # this hook did not start a grad reduce: nothing changed
+        if not any(deferred.pending for deferred in self._deferred_wgrads.values()):
+            return
+        for group in self._groups_without_deferred_wgrad:
+            if group.grad_reduce_handle is None and not group.grad_reduce_finished:
+                return
+        self._run_deferred_wgrads("run_trigger")
+
+    def _run_deferred_wgrads(self, reason: str):
+        for deferred in self._deferred_wgrads.values():
+            deferred.run(reason)
 
     @contextmanager
     def no_sync(self):
@@ -825,7 +940,28 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+        deferred_wgrads = getattr(self, '_deferred_wgrads', None)
+        if deferred_wgrads:
+            # Deferred weight-gradient GEMMs not run in the backward pass (first iteration, no
+            # overlap_grad_reduce): run them (and release their grad ready) before any wait.
+            self._run_deferred_wgrads("run_finish")
+            if self._deferred_wgrad_log_steps < 3:
+                self._deferred_wgrad_log_steps += 1
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    "defer_output_layer_wgrad: "
+                    + ", ".join(
+                        f"{deferred.name} {dict(deferred.stats)}"
+                        for deferred in deferred_wgrads.values()
+                    ),
+                )
+            # The deferred parameters' bucket groups started their grad reduce last: wait on
+            # them last, so the other groups' post-reduce work runs while they are in flight.
+            bucket_groups = self._groups_without_deferred_wgrad + self._deferred_wgrad_groups
+        else:
+            bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
+        for bucket_group in bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
     def free_overlap_buffers(self):
@@ -849,6 +985,12 @@ class DistributedDataParallel(_BaseDataParallel):
             # to True, and there will be a double-GA.
             for param in self.params_with_grad:
                 param.grad_added_to_main_grad = False
+        for deferred in (getattr(self, '_deferred_wgrads', None) or {}).values():
+            if deferred.drop():
+                logger.warning(
+                    "defer_output_layer_wgrad: a deferred weight-gradient GEMM of the previous "
+                    "backward pass never ran (no finish_grad_sync); dropped"
+                )
         for buffer in self.buffers + self.expert_parallel_buffers:
             buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:

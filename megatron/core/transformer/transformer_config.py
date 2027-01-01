@@ -875,6 +875,28 @@ class TransformerConfig(ModelParallelConfig):
     the per-partition vocabulary size must be multiples of 32; a GEMM whose token count is not
     a multiple of 32 runs in high precision (warned once)."""
 
+    defer_output_layer_wgrad: bool = False
+    """If True, the GPT output layer's weight-gradient GEMM (``dY^T @ X`` over the logits
+    gradient, the first and one of the largest weight gradients of the backward pass) runs at the
+    end of the backward pass instead of in the output layer's backward: it then overlaps the
+    gradient reduce-scatters of the last buckets, and the output weight's bucket starts its
+    reduce-scatter right after it (see megatron.core.distributed.deferred_wgrad). The same GEMM
+    on the same operands into the same main_grad: gradients are bitwise unchanged. The logits
+    gradient stays allocated until the GEMM runs (memory). Engaged by DistributedDataParallel
+    with gradient accumulation fusion into main_grad (the layer runs the GEMM inline
+    otherwise). Requires gradient_accumulation_fusion, untied embedding and output weights, no
+    sequence parallelism and no defer_embedding_wgrad_compute; not with the TE output layer
+    (fp8_output_proj). Usually combined with ``output_layer_own_grad_bucket``."""
+
+    output_layer_own_grad_bucket: bool = False
+    """If True, the GPT output weight gets a DDP gradient bucket of its own (the distributed
+    optimizer's bucket layout closes a bucket before and after it, as for a shared embedding).
+    With ``defer_output_layer_wgrad`` its bucket's reduce-scatter, the last of the backward
+    pass, then carries only the output weight. Buffer offsets of all parameters stay the same;
+    the buckets before the next bucket boundary are split (changes the reduce-scatter shards of
+    that region, hence the summation order of its gradient and grad-norm reductions). No effect
+    with tied embedding and output weights."""
+
     fp8_dot_product_attention: bool = False
     """When set to True, use the FP8 implementation of Dot Product Attention."""
 
@@ -2968,6 +2990,28 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "fp8_output_proj_fprop_only and fp8_output_proj are mutually exclusive "
                     "(MXFP8 forward GEMM only vs. MXFP8 forward and backward)."
+                )
+
+        if self.defer_output_layer_wgrad:
+            if not self.gradient_accumulation_fusion:
+                raise ValueError(
+                    "defer_output_layer_wgrad requires gradient_accumulation_fusion (the deferred "
+                    "GEMM accumulates into main_grad)."
+                )
+            if self.sequence_parallel:
+                raise ValueError(
+                    "defer_output_layer_wgrad does not support sequence_parallel (the output "
+                    "layer's wgrad input is the shared all-gather buffer)."
+                )
+            if self.defer_embedding_wgrad_compute:
+                raise ValueError(
+                    "defer_output_layer_wgrad and defer_embedding_wgrad_compute are mutually "
+                    "exclusive."
+                )
+            if self.fp8_output_proj:
+                raise ValueError(
+                    "defer_output_layer_wgrad needs Megatron's ColumnParallelLinear output layer, "
+                    "not the TE one of fp8_output_proj (fp8_output_proj_fprop_only is supported)."
                 )
 
         # FP4 validation

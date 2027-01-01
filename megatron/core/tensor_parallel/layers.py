@@ -312,6 +312,43 @@ def _initialize_affine_weight_cpu(
     return None
 
 
+def _attached_deferred_wgrad(weight: torch.Tensor):
+    """The weight's ``DeferredWeightGrad`` (megatron.core.distributed.deferred_wgrad) when a
+    DistributedDataParallel owns it, else None (the weight-gradient GEMM then runs inline)."""
+    deferred = getattr(weight, "deferred_wgrad", None)
+    if deferred is None or not deferred.attached:
+        return None
+    return deferred
+
+
+def _main_grad_wgrad_gemm_accum(
+    weight: torch.Tensor, grad_output: torch.Tensor, total_input: torch.Tensor
+) -> None:
+    """``weight.main_grad += grad_output^T @ total_input`` with the fused (apex) kernels."""
+    if weight.main_grad.dtype == torch.float32:
+        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
+            total_input, grad_output, weight.main_grad
+        )
+    elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
+        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16(
+            total_input, grad_output, weight.main_grad
+        )
+    else:
+        raise RuntimeError("Unsupported gradient type for gradient accumulation fusion")
+
+
+def _make_deferred_main_grad_wgrad(
+    weight: torch.Tensor, grad_output: torch.Tensor, total_input: torch.Tensor
+) -> Callable[[], None]:
+    """The fused weight-gradient GEMM into ``weight.main_grad`` as a closure for a
+    ``DeferredWeightGrad``: the same kernel on the same operands as the inline path."""
+
+    def wgrad():
+        _main_grad_wgrad_gemm_accum(weight, grad_output, total_input)
+
+    return wgrad
+
+
 class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
     """``F.embedding`` whose backward adds the weight gradient into ``weight.main_grad``.
 
@@ -1001,22 +1038,18 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         if ctx.gradient_accumulation_fusion:
             if wgrad_compute:
                 # In case of Megatron-FSDP, need to create main grad buffers in-place
+                deferred_wgrad = _attached_deferred_wgrad(weight)
                 if hasattr(weight, "__fsdp_param__"):
                     weight.main_grad = weight.get_main_grad()
                     _wgrad_gemm(weight.main_grad, grad_output, total_input)
+                elif deferred_wgrad is not None:
+                    # The same GEMM at the end of the backward pass (see
+                    # megatron.core.distributed.deferred_wgrad), on the same operands.
+                    deferred_wgrad.defer(
+                        _make_deferred_main_grad_wgrad(weight, grad_output, total_input)
+                    )
                 else:
-                    if weight.main_grad.dtype == torch.float32:
-                        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
-                            total_input, grad_output, weight.main_grad
-                        )
-                    elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
-                        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16(
-                            total_input, grad_output, weight.main_grad
-                        )
-                    else:
-                        raise RuntimeError(
-                            "Unsupported gradient type for gradient accumulation fusion"
-                        )
+                    _main_grad_wgrad_gemm_accum(weight, grad_output, total_input)
 
             if hasattr(weight, "grad_added_to_main_grad"):
                 weight.grad_added_to_main_grad = True

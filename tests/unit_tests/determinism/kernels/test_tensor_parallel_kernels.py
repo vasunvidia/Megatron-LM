@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.distributed.deferred_wgrad import DEFERRED_WGRAD_ATTR, DeferredWeightGrad
 from megatron.core.extensions.transformer_engine import te_general_gemm
 from megatron.core.fusions.fused_embedding_wgrad import accumulate_embedding_wgrad
 from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
@@ -44,12 +45,14 @@ from megatron.core.utils import init_method_normal
 from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
+    bytes_equal,
     deterministic_algorithms,
     seeded,
 )
 from tests.unit_tests.determinism.kernels.softmax_offset import (
     assert_softmax_offset_clipping_replays,
 )
+from tests.unit_tests.determinism.utils import RacingStreams
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -397,6 +400,46 @@ class TestTensorParallelLayers:
             contention=True,
             what=f"column linear[mxfp8 fprop, fusion={grad_accum_fusion}]",
         )
+
+    @pytest.mark.skipif(
+        not HAVE_WGRAD_ACCUM_EXT, reason="apex fused_weight_gradient_mlp_cuda missing"
+    )
+    @pytest.mark.single_rank
+    def test_column_parallel_linear_deferred_wgrad_replays(self):
+        """Replay the weight-gradient GEMM deferred by defer_output_layer_wgrad: run at the end
+        of the backward pass, it writes the same main_grad bits as the inline GEMM."""
+        seeded()
+        config = _config(hidden_size=512, num_attention_heads=8, gradient_accumulation_fusion=True)
+        module = ColumnParallelLinear(
+            512, 4096, config=config, init_method=init_method_normal(0.02), bias=False
+        ).cuda()
+        weight = module.weight
+        weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+        x = torch.randn(2048, 2, 512, device="cuda", dtype=torch.bfloat16)
+        grad_output = torch.randn(2048, 2, 4096, device="cuda", dtype=torch.bfloat16)
+
+        def fwd_bwd(deferred):
+            setattr(weight, DEFERRED_WGRAD_ATTR, deferred)
+            weight.main_grad.zero_()
+            weight.grad_added_to_main_grad = False
+            inp = x.clone().requires_grad_(True)
+            out, _ = module(inp)
+            out.backward(grad_output)
+            if deferred is not None:
+                assert deferred.pending and not torch.any(weight.main_grad)
+                assert deferred.run()
+            torch.cuda.synchronize()
+            return inp.grad.clone(), weight.main_grad.clone()
+
+        inline = fwd_bwd(None)
+        for _ in range(3):
+            deferred = DeferredWeightGrad()
+            deferred.attached = True
+            with RacingStreams():
+                replay = fwd_bwd(deferred)
+            for ref, got in zip(inline, replay):
+                assert bytes_equal(ref, got), "deferred wgrad differs from the inline GEMM"
+        delattr(weight, DEFERRED_WGRAD_ATTR)
 
 
 # --- apex fused layer norm ------------------------------------------------------------------
