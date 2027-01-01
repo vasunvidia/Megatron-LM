@@ -290,11 +290,29 @@ def _run_gpt(
     return ddp, model, out, orders
 
 
-def _assert_bitwise(ref, got):
+def _differing_params(ddp, index, r, g):
+    """The params of grad buffer `index` of `ddp` whose gradients differ, with their counts."""
+    buffer = (ddp.buffers + ddp.expert_parallel_buffers)[index]
+    names = {param: name for name, param in ddp.module.named_parameters()}
+    diff = _bits(r) != _bits(g)
+    return [
+        f"{names.get(param, '?')} (bucket {bucket_id}): {int(diff[start:end].sum())}"
+        for param, (start, end, bucket_id) in buffer.param_index_map.items()
+        if bool(diff[start:end].any())
+    ]
+
+
+def _assert_bitwise(ref, got, ddp=None):
+    """With `ddp` (the DDP of `got`), a mismatch names the params whose gradients differ."""
     for step, ((rb, rl), (gb, gl)) in enumerate(zip(ref, got)):
-        for r, g in zip(rb, gb):
+        for index, (r, g) in enumerate(zip(rb, gb)):
             assert not torch.isnan(g).any(), step
-            assert torch.equal(_bits(r), _bits(g)), (step, int((_bits(r) != _bits(g)).sum()))
+            assert torch.equal(_bits(r), _bits(g)), (
+                step,
+                index,
+                int((_bits(r) != _bits(g)).sum()),
+                _differing_params(ddp, index, r, g) if ddp is not None else None,
+            )
         for r, g in zip(rl, gl):
             assert torch.equal(_bits(r), _bits(g)), step
 
@@ -403,8 +421,8 @@ class TestDeferOutputLayerWgradGPT:
         _init_microbatches()
         common = dict(use_distributed_optimizer=True)
         _, _, ref, _ = _run_gpt(common, defer, own_bucket, steps=2)
-        _, _, got, _ = _run_gpt(common, defer, own_bucket, steps=2)
-        _assert_bitwise(ref, got)
+        ddp, _, got, _ = _run_gpt(common, defer, own_bucket, steps=2)
+        _assert_bitwise(ref, got, ddp)
 
     def test_zero_grad_buffer_drops_pending(self):
         """A backward pass without finish_grad_sync leaves a pending GEMM; zero_grad_buffer drops
@@ -448,11 +466,18 @@ class TestDeferOutputLayerWgradGPT:
     def test_cuda_graph_captured_step_bitwise(self, own_bucket):
         """Forward, backward and finish_grad_sync of one step captured in a CUDA graph (as a
         full-iteration graph does): the deferred GEMM and the grad reduces it releases are
-        captured where they ran, and replay gives the inline eager step's gradients bitwise."""
+        captured where they ran, and replay gives the inline eager step's gradients bitwise.
+        The MoE layers drop and pad to capacity, as in a captured step: the dropless dispatcher
+        synchronizes with the host."""
         _init_microbatches()
         results = []
         for defer in (False, True):
-            config, model = _gpt_moe(defer, own_bucket)
+            config, model = _gpt_moe(
+                defer,
+                own_bucket,
+                moe_expert_capacity_factor=1.0,
+                moe_pad_expert_input_to_capacity=True,
+            )
             with torch.no_grad():
                 if not _INIT_PARAMS:
                     _INIT_PARAMS.update(
