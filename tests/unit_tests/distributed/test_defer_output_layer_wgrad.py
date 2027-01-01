@@ -250,8 +250,9 @@ def _run_gpt(
     bucket_size=100_000,
     monkeypatch=None,
 ):
-    """Train `steps` iterations; returns ddp, model, per-step (grad buffers, losses) and, with
-    monkeypatch, the per-step grad-reduce start order."""
+    """Train `steps` iterations of `num_microbatches` micro-batches (or a list with each step's
+    count); returns ddp, model, per-step (grad buffers, losses) and, with monkeypatch, the
+    per-step grad-reduce start order."""
     config, model = _gpt_moe(defer, own_bucket)
     with torch.no_grad():
         if not _INIT_PARAMS:
@@ -270,9 +271,12 @@ def _run_gpt(
         if recorder is not None:
             recorder.order = []
         losses = []
-        for mb in range(num_microbatches):
+        step_microbatches = (
+            num_microbatches[step] if isinstance(num_microbatches, list) else num_microbatches
+        )
+        for mb in range(step_microbatches):
             tokens, position_ids, labels = _batch(step, mb)
-            if mb < num_microbatches - 1:
+            if mb < step_microbatches - 1:
                 with ddp.no_sync():
                     loss = ddp(tokens, position_ids, None, labels=labels)
                     loss.float().sum().backward()
@@ -379,6 +383,41 @@ class TestDeferOutputLayerWgradGPT:
         stats = getattr(model.output_layer.weight, DEFERRED_WGRAD_ATTR).stats
         assert stats["deferred"] == 6 and stats["run_next_defer"] == 3
         assert stats["run_finish"] + stats["run_trigger"] == 3
+
+    @pytest.mark.parametrize("microbatches", [[1, 2, 1], [2, 1, 2]])
+    def test_gpt_moe_microbatch_count_changes_bitwise(self, microbatches):
+        """The number of micro-batches changes between steps (e.g. batch-size ramp-up): the
+        deferred GEMM of a no_sync micro-batch releases no grad ready, so the output weight counts
+        one grad ready per step, as without the deferral; bitwise equal to inline."""
+        _init_microbatches()
+        common = dict(use_distributed_optimizer=True)
+        steps = len(microbatches)
+        _, _, ref, _ = _run_gpt(common, False, True, steps=steps, num_microbatches=microbatches)
+        ddp, model, got, _ = _run_gpt(
+            common, True, True, steps=steps, num_microbatches=microbatches
+        )
+        _assert_bitwise(ref, got, ddp)
+        weight = model.output_layer.weight
+        assert ddp.param_to_bucket_group[weight].golden_per_param_grad_ready_counts[weight] == 1
+        stats = getattr(weight, DEFERRED_WGRAD_ATTR).stats
+        assert stats["deferred"] == sum(microbatches)
+        assert stats["run_next_defer"] == sum(microbatches) - steps
+        assert stats["run_finish"] == 1 and stats["run_trigger"] == steps - 1
+
+    def test_gpt_moe_distributed_optimizer_instances_bitwise(self):
+        """Two distributed optimizer instances: the grad reduces start synchronously on the
+        communication stream (no handle), and the deferred GEMM still runs in the backward pass
+        once the other bucket groups started theirs; bitwise equal to inline."""
+        if Utils.world_size < 4 or Utils.world_size % 2:
+            pytest.skip("needs an even world size of at least 4")
+        Utils.initialize_model_parallel(num_distributed_optimizer_instances=2)
+        _init_microbatches()
+        common = dict(use_distributed_optimizer=True, num_distributed_optimizer_instances=2)
+        _, _, ref, _ = _run_gpt(common, False, True)
+        ddp, model, got, _ = _run_gpt(common, True, True)
+        _assert_bitwise(ref, got, ddp)
+        stats = getattr(model.output_layer.weight, DEFERRED_WGRAD_ATTR).stats
+        assert stats["run_finish"] == 1 and stats["run_trigger"] == 2
 
     @pytest.mark.parametrize("num_microbatches", [1, 2])
     def test_gpt_moe_without_overlap_grad_reduce_bitwise(self, num_microbatches):

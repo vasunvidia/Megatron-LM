@@ -892,9 +892,10 @@ class TransformerConfig(ModelParallelConfig):
     """If True, the GPT output weight gets a DDP gradient bucket of its own (the distributed
     optimizer's bucket layout closes a bucket before and after it, as for a shared embedding).
     With ``defer_output_layer_wgrad`` its bucket's reduce-scatter, the last of the backward
-    pass, then carries only the output weight. Buffer offsets of all parameters stay the same;
-    the buckets before the next bucket boundary are split (changes the reduce-scatter shards of
-    that region, hence the summation order of its gradient and grad-norm reductions). No effect
+    pass, then carries only the output weight. The buckets before the next bucket boundary are
+    split (changes the reduce-scatter shards of that region, hence the summation order of its
+    gradient and grad-norm reductions); with the distributed optimizer the padding of the extra
+    bucket ends can also shift later parameters' buffer offsets and grow the buffer. No effect
     with tied embedding and output weights."""
 
     fp8_dot_product_attention: bool = False

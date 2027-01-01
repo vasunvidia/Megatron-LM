@@ -355,6 +355,10 @@ class _ParamAndGradBucketGroup:
         # bucket group early-drain its predecessor without the end-of-step finalize loop
         # double-waiting. Reset by `reset()`.
         self.grad_reduce_finished = False
+        # Per-iteration flag: True once start_grad_sync has dispatched this step's grad reduce
+        # (asynchronous or, with several distributed optimizer instances, on the communication
+        # stream). Reset by `reset()`.
+        self.grad_reduce_started = False
 
         # Each time a local shard is created from bucket.param_data or bucket.grad_data, it
         # introduces some CPU overheads. We use these two lists to cache the created local
@@ -405,6 +409,7 @@ class _ParamAndGradBucketGroup:
         self.per_param_grad_ready_counts = {}
         self.is_last_microbatch = True
         self.grad_reduce_finished = False
+        self.grad_reduce_started = False
 
     def _post_param_sync(self):
         """Run post-processing after param all-gather completes."""
@@ -665,6 +670,7 @@ class _ParamAndGradBucketGroup:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.
             return
+        self.grad_reduce_started = True
 
         # Drain the predecessor bucket group's reduce-scatter before allocating ours. Only
         # linked under reduce_scatter_with_fp32_accumulation, which holds an intermediate

@@ -734,14 +734,15 @@ class DistributedDataParallel(_BaseDataParallel):
                 deferred = deferred_wgrads.get(param) if deferred_wgrads else None
                 if deferred is not None and deferred.pending:
                     # TransformerConfig.defer_output_layer_wgrad: the weight-gradient GEMM has
-                    # not run yet; its bucket may start its grad reduce only after it.
-                    deferred.withhold_grad_ready(
-                        lambda: (
-                            self._register_grad_ready(param)
-                            if self.ddp_config.overlap_grad_reduce
-                            else None
-                        )
-                    )
+                    # not run yet; its bucket may start its grad reduce only after it. Withhold
+                    # the grad ready only where it counts now (overlap_grad_reduce, last
+                    # micro-batch): under no_sync register_grad_ready is a no-op, and a release
+                    # run after no_sync exited would count.
+                    if (
+                        self.ddp_config.overlap_grad_reduce
+                        and self.param_to_bucket_group[param].is_last_microbatch
+                    ):
+                        deferred.withhold_grad_ready(lambda: self._register_grad_ready(param))
                 elif self.ddp_config.overlap_grad_reduce:
                     self._register_grad_ready(param)
                     if deferred_wgrads:
@@ -832,12 +833,12 @@ class DistributedDataParallel(_BaseDataParallel):
     def _maybe_run_deferred_wgrads(self, bucket_group):
         """Run the pending deferred weight-gradient GEMMs once every bucket group without a
         deferred parameter has started its grad reduce (the end of the backward pass)."""
-        if bucket_group.grad_reduce_handle is None and not bucket_group.grad_reduce_finished:
+        if not bucket_group.grad_reduce_started:
             return  # this hook did not start a grad reduce: nothing changed
         if not any(deferred.pending for deferred in self._deferred_wgrads.values()):
             return
         for group in self._groups_without_deferred_wgrad:
-            if group.grad_reduce_handle is None and not group.grad_reduce_finished:
+            if not group.grad_reduce_started:
                 return
         self._run_deferred_wgrads("run_trigger")
 
