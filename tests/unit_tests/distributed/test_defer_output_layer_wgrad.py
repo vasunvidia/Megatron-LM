@@ -524,13 +524,21 @@ class TestDeferOutputLayerWgradGPT:
                     )
                 for n, p in model.named_parameters():
                     p.copy_(_INIT_PARAMS[n])
-            ddp = DistributedDataParallel(
-                config,
-                DistributedDataParallelConfig(
-                    overlap_grad_reduce=True, use_distributed_optimizer=True, bucket_size=100_000
-                ),
-                model,
-            )
+            # DDP built, warmed up and captured on one stream, as a full-iteration graph does
+            # (_ddp_wrap builds DDP on the capture stream): the grad-reduce hooks then run, and
+            # their reduce-scatters are captured, on it.
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                ddp = DistributedDataParallel(
+                    config,
+                    DistributedDataParallelConfig(
+                        overlap_grad_reduce=True,
+                        use_distributed_optimizer=True,
+                        bucket_size=100_000,
+                    ),
+                    model,
+                )
             tokens, position_ids, labels = (t.clone() for t in _batch(0))
 
             def step():
@@ -540,8 +548,6 @@ class TestDeferOutputLayerWgradGPT:
                 return loss
 
             # Eager warm-up steps (the first one marks the end of the first batch).
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 for _ in range(2):
                     ddp.zero_grad_buffer()
@@ -555,11 +561,8 @@ class TestDeferOutputLayerWgradGPT:
                 continue
             deferred = getattr(model.output_layer.weight, DEFERRED_WGRAD_ATTR)
             ddp.zero_grad_buffer()
-            # Captured as FullCudaGraphWrapper captures: stale autograd stream references
-            # redirected (DDP's retained AccumulateGrad nodes), thread-local capture errors (the
-            # NCCL watchdog thread queries events during the capture).
-            if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
-                torch.autograd.graph.set_override_stale_capture_stream(True)
+            # Captured as FullCudaGraphWrapper captures: thread-local capture errors (the NCCL
+            # watchdog thread queries events during the capture).
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):
