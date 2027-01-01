@@ -21,9 +21,11 @@ Protocol (one ``DeferredWeightGrad`` per parameter, stored as ``param.deferred_w
   bucket cannot start its reduce-scatter before the GEMM ran;
 * the GEMM runs (:meth:`run`) and the withheld "grad ready" is released when every bucket group
   that does not hold a deferred parameter has started its grad reduce (the end of the backward
-  pass), else at the latest at the start of ``DistributedDataParallel.finish_grad_sync`` (first
-  iteration, ``overlap_grad_reduce=False``), or at the next ``defer`` (several micro-batches:
-  each runs before the next micro-batch stashes its own).
+  pass), else in ``DistributedDataParallel.start_grad_sync`` before the deferred parameters'
+  bucket groups start (a backward pass run under ``no_sync``, e.g. a later pipeline stage with
+  ``grad_sync_func``), at the latest at the start of ``DistributedDataParallel.finish_grad_sync``
+  (first iteration, ``overlap_grad_reduce=False``), or at the next ``defer`` (several
+  micro-batches: each runs before the next micro-batch stashes its own).
 
 The same GEMM on the same operands into the same ``main_grad``, only later: bitwise identical
 gradients.
@@ -54,7 +56,13 @@ class DeferredWeightGrad:
         # Set by DistributedDataParallel when it owns the parameter: until then the layer runs
         # its GEMM inline (nobody would run a deferred one).
         self.attached = False
-        self.stats = {"deferred": 0, "run_trigger": 0, "run_finish": 0, "run_next_defer": 0}
+        self.stats = {
+            "deferred": 0,
+            "run_trigger": 0,
+            "run_start": 0,
+            "run_finish": 0,
+            "run_next_defer": 0,
+        }
 
     @property
     def pending(self) -> bool:

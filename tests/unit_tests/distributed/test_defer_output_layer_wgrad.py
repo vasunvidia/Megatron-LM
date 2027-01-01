@@ -527,7 +527,9 @@ class TestDeferOutputLayerWgradGPT:
 
 class TestDeferOutputLayerWgradPipeline:
     """PP=2 with the 1F1B schedule and overlap_grad_reduce: the last stage's deferred GEMM runs
-    at the next micro-batch's defer or at the end of the backward pass, bitwise equal to inline."""
+    at the next micro-batch's defer or at the end of the backward pass, bitwise equal to inline.
+    With grad_sync_func (align_grad_reduce), the last stage's backward runs under no_sync and the
+    GEMM runs in DistributedDataParallel.start_grad_sync, before its bucket group's grad reduce."""
 
     PP = 2
     NUM_MICROBATCHES = 4
@@ -536,7 +538,7 @@ class TestDeferOutputLayerWgradPipeline:
         destroy_num_microbatches_calculator()
         Utils.destroy_model_parallel()
 
-    def _run(self, defer):
+    def _run(self, defer, grad_sync_func):
         Utils.initialize_model_parallel(pipeline_model_parallel_size=self.PP)
         pre_process = parallel_state.is_pipeline_first_stage()
         post_process = parallel_state.is_pipeline_last_stage()
@@ -560,6 +562,8 @@ class TestDeferOutputLayerWgradPipeline:
             model,
         )
         config.no_sync_func = ddp.no_sync
+        if grad_sync_func:
+            config.grad_sync_func = ddp.start_grad_sync
         config.finalize_model_grads_func = finalize_model_grads
 
         def forward_step(iterator, model):
@@ -599,13 +603,16 @@ class TestDeferOutputLayerWgradPipeline:
         Utils.destroy_model_parallel()
         return results, stats
 
-    def test_pipeline_bitwise(self):
+    @pytest.mark.parametrize("grad_sync_func", [False, True])
+    def test_pipeline_bitwise(self, grad_sync_func):
         if Utils.world_size % self.PP:
             pytest.skip(f"needs a world size divisible by {self.PP}")
         _init_microbatches(num_microbatches=self.NUM_MICROBATCHES, pipeline_parallel_size=self.PP)
-        ref, _ = self._run(False)
-        got, stats = self._run(True)
+        ref, _ = self._run(False, grad_sync_func)
+        got, stats = self._run(True, grad_sync_func)
         _assert_bitwise(ref, got)
         if stats is not None:
             assert stats["deferred"] == 2 * self.NUM_MICROBATCHES
             assert stats["run_next_defer"] == 2 * (self.NUM_MICROBATCHES - 1)
+            if grad_sync_func:
+                assert stats["run_start"] == 2

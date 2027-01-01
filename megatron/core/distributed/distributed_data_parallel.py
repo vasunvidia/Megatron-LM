@@ -928,6 +928,17 @@ class DistributedDataParallel(_BaseDataParallel):
         calls. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        deferred_wgrads = getattr(self, '_deferred_wgrads', None)
+        if deferred_wgrads:
+            # Deferred weight-gradient GEMMs still pending (a backward pass run under no_sync,
+            # e.g. a later pipeline stage with grad_sync_func): run them before their bucket
+            # groups start the grad reduce, after the other groups did.
+            for bucket_group in self._groups_without_deferred_wgrad:
+                bucket_group.start_grad_sync()
+            self._run_deferred_wgrads("run_start")
+            for bucket_group in self._deferred_wgrad_groups:
+                bucket_group.start_grad_sync()
+            return
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.start_grad_sync()
 
