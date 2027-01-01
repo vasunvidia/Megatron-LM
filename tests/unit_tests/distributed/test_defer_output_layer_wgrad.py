@@ -555,12 +555,14 @@ class TestDeferOutputLayerWgradGPT:
                 continue
             deferred = getattr(model.output_layer.weight, DEFERRED_WGRAD_ATTR)
             ddp.zero_grad_buffer()
-            # As FullCudaGraphWrapper before its capture: DDP's retained AccumulateGrad nodes
-            # still reference the stream they were created on.
+            # Captured as FullCudaGraphWrapper captures: stale autograd stream references
+            # redirected (DDP's retained AccumulateGrad nodes), thread-local capture errors (the
+            # NCCL watchdog thread queries events during the capture).
             if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
                 torch.autograd.graph.set_override_stale_capture_stream(True)
+            torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):
                 step()
             assert deferred.stats["run_trigger"] >= 2  # run by the hooks, also during capture
             for _ in range(2):
