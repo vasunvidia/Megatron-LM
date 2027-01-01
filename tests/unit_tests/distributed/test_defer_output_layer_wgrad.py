@@ -555,6 +555,10 @@ class TestDeferOutputLayerWgradGPT:
                 continue
             deferred = getattr(model.output_layer.weight, DEFERRED_WGRAD_ATTR)
             ddp.zero_grad_buffer()
+            # As FullCudaGraphWrapper before its capture: DDP's retained AccumulateGrad nodes
+            # still reference the stream they were created on.
+            if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
+                torch.autograd.graph.set_override_stale_capture_stream(True)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 step()
