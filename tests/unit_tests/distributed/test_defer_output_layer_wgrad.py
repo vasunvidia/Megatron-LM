@@ -8,7 +8,15 @@ output weight can get a DDP bucket of its own. Deferral alone is bitwise neutral
 operands, same buffer layout). Checked for one or several micro-batches, with and without the
 distributed optimizer and overlap_grad_reduce, with the reduce_scatter_with_fp32_accumulation
 drain chain, under pipeline parallelism, and for a training step captured in a CUDA graph.
+
+The runs compared bit for bit use --deterministic-mode's recipe, as the bit-exact correctness
+tests do (tests/unit_tests/determinism/correctness): its environment (NCCL ring reductions,
+deterministic TE attention, a fixed cuBLAS workspace), set at import, before NCCL and cuBLAS read
+it; TransformerConfig.deterministic_mode; and torch's deterministic algorithms (the MoE permute
+and unpermute index ops).
 """
+
+import os
 
 import pytest
 import torch
@@ -29,7 +37,10 @@ from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
+from megatron.training.determinism import apply_determinism_env
 from tests.unit_tests.test_utilities import Utils
+
+apply_determinism_env(os.environ)
 
 try:
     import fused_weight_gradient_mlp_cuda  # noqa: F401
@@ -41,6 +52,17 @@ except ImportError:
 pytestmark = pytest.mark.skipif(
     not HAVE_WGRAD_FUSION, reason="needs apex fused_weight_gradient_mlp_cuda"
 )
+
+
+@pytest.fixture(autouse=True)
+def _deterministic_algorithms():
+    """torch.use_deterministic_algorithms as BitExactRunner sets it, restored after the test."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    yield
+    torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
 
 NUM_LAYERS = 2
 NUM_EXPERTS = 4
@@ -197,6 +219,7 @@ def _gpt_moe(defer, own_bucket, pre_process=True, post_process=True, **config_ov
         bf16=True,
         params_dtype=torch.bfloat16,
         gradient_accumulation_fusion=True,
+        deterministic_mode=True,
         defer_output_layer_wgrad=defer,
         output_layer_own_grad_bucket=own_bucket,
         **config_overrides,
